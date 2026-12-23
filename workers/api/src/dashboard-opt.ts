@@ -4,6 +4,8 @@
  * decides *which* plan to use and the session-visit CTE shape.
  */
 
+import { SESSION_MAX_SPAN_MS } from '../../../shared/ids';
+
 /** Dims stored on events, not on sessions — these force the event scan. */
 export const EVENT_LEVEL_DIMS = new Set([
   'page', 'browser', 'os', 'region', 'city',
@@ -67,19 +69,25 @@ export function canBreakdownFromSessions(dim: string, filters: { dim: string }[]
 /**
  * How far back to read events for candidate sessions.
  * - unbounded: leftover tab reconstruction (session_id index, all months)
- * - session-history: overlapping sessions from MIN(started_at) through now,
- *   walked by idx_ev*_site_ts then joined to candidates
+ * - session-history: overlapping sessions from max(MIN(started_at),
+ *   periodStart - SESSION_MAX_SPAN_MS) through now, walked once via
+ *   idx_ev*_site_ts and filtered with session_id IN (candidates)
  * - period: in-period events only via idx_ev*_site_ts (no visit reconstruction)
  *
- * Period and session-history must not use idx_ev*_session: that index is only
- * (session_id), so a join of every overlapping session reads that session's
- * full event history (pulses included) and then applies the time filter.
+ * Do not INNER JOIN candidates onto a site_ts INDEXED BY scan. Without
+ * sqlite_stat1, D1 can put candidates outer and re-run the whole time-range
+ * search once per session. Restricting with IN (SELECT session_id FROM
+ * candidates) keeps one range scan. The session_id index stays off this path:
+ * it is only (session_id) and reads each session's full history first.
  */
 export type EventScanWindow = 'unbounded' | 'session-history' | 'period';
 
-export function eventScanWhere(window: EventScanWindow): string {
+export function eventScanWhere(window: EventScanWindow, restrictToCandidates = false): string {
   if (window === 'unbounded') return 't.ts<=?';
-  return 't.site_id=? AND t.ts>=? AND t.ts<?';
+  const range = 't.site_id=? AND t.ts>=? AND t.ts<?';
+  return restrictToCandidates
+    ? `${range} AND t.session_id IN (SELECT session_id FROM candidates)`
+    : range;
 }
 
 export function eventScanBindCount(window: EventScanWindow): number {
@@ -102,7 +110,13 @@ export function eventTableRange(
   if (window === 'unbounded') return { start: 0, end: args.stop };
   if (window === 'period') return { start: args.periodStart, end: args.stop };
   if (args.minStartedAt == null) return null;
-  return { start: args.minStartedAt, end: args.now + 1 };
+  // One zombie session (pulse-refreshed last_active) must not widen the
+  // whole-site site_ts walk to many days. Sessions are cut at 30 min idle or
+  // local midnight, so one day of slack before periodStart is enough.
+  return {
+    start: Math.max(args.minStartedAt, args.periodStart - SESSION_MAX_SPAN_MS),
+    end: args.now + 1,
+  };
 }
 
 export const CANDIDATE_LOOKBACK_SQL =
@@ -114,33 +128,13 @@ export function sessionIndexedEventFrom(table: string): string {
        ON t.session_id=c.session_id AND t.site_id=c.site_id`;
 }
 
-export function siteTsEventFrom(table: string, joinCandidates: boolean): string {
-  const join = joinCandidates
-    ? ' INNER JOIN candidates c ON t.session_id=c.session_id AND t.site_id=c.site_id'
-    : '';
-  return `FROM ${table} t INDEXED BY idx_ev${table.slice(7)}_site_ts${join}`;
+export function siteTsEventFrom(table: string): string {
+  return `FROM ${table} t INDEXED BY idx_ev${table.slice(7)}_site_ts`;
 }
 
-export function eventScanFrom(
-  table: string, window: EventScanWindow, joinCandidates: boolean,
-): string {
+export function eventScanFrom(table: string, window: EventScanWindow): string {
   if (window === 'unbounded') return sessionIndexedEventFrom(table);
-  return siteTsEventFrom(table, joinCandidates);
-}
-
-/** Unfiltered page/source can use hourly rollups when every local day is covered. */
-export const ROLLUP_BREAKDOWN_DIMS = new Set(['page', 'source']);
-
-export function canUseRollupBreakdown(dim: string, filters: { dim: string }[]): boolean {
-  return ROLLUP_BREAKDOWN_DIMS.has(dim) && filters.length === 0;
-}
-
-/** Inclusive calendar-day count for YYYY-MM-DD period bounds. */
-export function rollupPeriodDays(start: string, end: string): number {
-  const a = Date.parse(`${start}T00:00:00Z`);
-  const b = Date.parse(`${end}T00:00:00Z`);
-  if (!Number.isFinite(a) || !Number.isFinite(b) || b < a) return 0;
-  return Math.round((b - a) / 86400e3) + 1;
+  return siteTsEventFrom(table);
 }
 
 export interface VisitEvent {

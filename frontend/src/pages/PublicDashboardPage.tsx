@@ -39,6 +39,7 @@ export function PublicDashboardPage({ siteId, token }: { siteId: string; token: 
   const [bottomTab, setBottomTab] = useState<BottomTabId>('quality');
   const [loading, setLoading] = useState(true);
   const [cardsReady, setCardsReady] = useState(false);
+  const [secondaryReady, setSecondaryReady] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -60,14 +61,11 @@ export function PublicDashboardPage({ siteId, token }: { siteId: string; token: 
     let alive = true;
     setLoading(true);
     setCardsReady(false);
-    Promise.all([
-      api.publicOverview(siteId, token, period),
-      api.publicTimeseries(siteId, token, activeMetric, period, interval),
-    ])
-      .then(([ov, ts]) => {
+    setSecondaryReady(false);
+    api.publicOverview(siteId, token, period)
+      .then((ov) => {
         if (!alive) return;
         setOverview(ov);
-        setPoints(ts.points ?? []);
         setCardsReady(true);
       })
       .catch(() => {
@@ -79,19 +77,48 @@ export function PublicDashboardPage({ siteId, token }: { siteId: string; token: 
     return () => {
       alive = false;
     };
-  }, [siteId, token, period, interval, activeMetric, notFound]);
+  }, [siteId, token, period, notFound]);
 
   useEffect(() => {
     if (notFound || !cardsReady) return;
     let alive = true;
+    api.publicTimeseries(siteId, token, activeMetric, period, interval)
+      .then((ts) => {
+        if (alive) setPoints(ts.points ?? []);
+      })
+      .catch(() => {
+        if (alive) setPoints([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [siteId, token, period, interval, activeMetric, notFound, cardsReady]);
+
+  useEffect(() => {
+    if (notFound || !cardsReady) return;
+    let alive = true;
+    api.publicBreakdown(siteId, token, 'page', period, 15)
+      .then((pg) => {
+        if (alive) setPages(pg.rows ?? []);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (alive) setSecondaryReady(true);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [siteId, token, period, notFound, cardsReady]);
+
+  useEffect(() => {
+    if (notFound || !secondaryReady) return;
+    let alive = true;
     Promise.all([
-      api.publicBreakdown(siteId, token, 'page', period, 15),
       api.publicBreakdown(siteId, token, 'country', period, 200),
       api.publicBreakdown(siteId, token, 'device', period, 15),
     ])
-      .then(([pg, cn, dv]) => {
+      .then(([cn, dv]) => {
         if (!alive) return;
-        setPages(pg.rows ?? []);
         setCountries(cn.rows ?? []);
         setDevices(dv.rows ?? []);
       })
@@ -99,7 +126,7 @@ export function PublicDashboardPage({ siteId, token }: { siteId: string; token: 
     return () => {
       alive = false;
     };
-  }, [siteId, token, period, notFound, cardsReady]);
+  }, [siteId, token, period, notFound, secondaryReady]);
 
   useEffect(() => {
     if (notFound || !cardsReady) return;
@@ -278,6 +305,7 @@ export function PublicDashboardPage({ siteId, token }: { siteId: string; token: 
           onTabChange={setBottomTab}
           isPublic
           publicToken={token}
+          ready={secondaryReady}
         />
       </main>
     </div>

@@ -4,7 +4,6 @@ import {
   assembleVisit,
   CANDIDATE_LOOKBACK_SQL,
   canBreakdownFromSessions,
-  canUseRollupBreakdown,
   eventCountsAsVisit,
   eventScanBindCount,
   eventScanBinds,
@@ -14,7 +13,6 @@ import {
   hasEventLevelFilter,
   hasVisitPageFilter,
   LEGACY_TAB_SQL,
-  rollupPeriodDays,
   sessionCountsAsVisit,
   sessionIndexedEventFrom,
   sessionVisitCtes,
@@ -24,6 +22,7 @@ import {
   visitNoExpr,
   visitOverlapsPeriod,
 } from './dashboard-opt.ts';
+import { SESSION_MAX_SPAN_MS } from '../../../shared/ids.ts';
 import {
   cachedDashboardJson,
   clearDashboardCache,
@@ -65,17 +64,6 @@ describe('event vs session breakdown plans', () => {
     assert.equal(canBreakdownFromSessions('browser', []), false);
   });
 
-  it('uses rollups only for unfiltered page and source', () => {
-    assert.equal(canUseRollupBreakdown('page', []), true);
-    assert.equal(canUseRollupBreakdown('source', []), true);
-    assert.equal(canUseRollupBreakdown('page', [{ dim: 'source' }]), false);
-    assert.equal(canUseRollupBreakdown('source', [{ dim: 'page' }]), false);
-    assert.equal(canUseRollupBreakdown('country', []), false);
-    assert.equal(canUseRollupBreakdown('browser', []), false);
-    assert.equal(canUseRollupBreakdown('overview' as string, []), false);
-    assert.equal(rollupPeriodDays('2026-12-23', '2026-12-23'), 1);
-    assert.equal(rollupPeriodDays('2026-12-22', '2026-12-23'), 2);
-  });
 
   it('builds visit CTEs from ordinary events without tab reconstruction', () => {
     const sql = sessionVisitCtes('');
@@ -152,6 +140,10 @@ describe('event vs session breakdown plans', () => {
 
   it('walks period and session-history by site_id+ts, and keeps the session_id index for tab reconstruction', () => {
     assert.equal(eventScanWhere('session-history'), 't.site_id=? AND t.ts>=? AND t.ts<?');
+    assert.equal(
+      eventScanWhere('session-history', true),
+      't.site_id=? AND t.ts>=? AND t.ts<? AND t.session_id IN (SELECT session_id FROM candidates)',
+    );
     assert.equal(eventScanBindCount('session-history'), 3);
     assert.equal(eventScanWhere('period'), 't.site_id=? AND t.ts>=? AND t.ts<?');
     assert.equal(eventScanBindCount('period'), 3);
@@ -165,14 +157,13 @@ describe('event vs session breakdown plans', () => {
       eventScanBinds('unbounded', { siteId: 's', now: 9, rangeStart: 1, rangeEnd: 5 }),
       [9],
     );
-    const siteTs = siteTsEventFrom('events_202612', false);
+    const siteTs = siteTsEventFrom('events_202612');
     assert.match(siteTs, /INDEXED BY idx_ev202612_site_ts/);
-    assert.doesNotMatch(siteTs, /candidates/);
-    const joined = eventScanFrom('events_202612', 'session-history', true);
-    assert.match(joined, /INDEXED BY idx_ev202612_site_ts/);
-    assert.match(joined, /INNER JOIN candidates c/);
-    assert.doesNotMatch(joined, /idx_ev202612_session/);
-    const tabs = eventScanFrom('events_202612', 'unbounded', true);
+    assert.doesNotMatch(siteTs, /JOIN candidates/);
+    const historyFrom = eventScanFrom('events_202612', 'session-history');
+    assert.equal(historyFrom, siteTs);
+    assert.doesNotMatch(historyFrom, /INNER JOIN/);
+    const tabs = eventScanFrom('events_202612', 'unbounded');
     assert.equal(tabs, sessionIndexedEventFrom('events_202612'));
     assert.match(tabs, /INDEXED BY idx_ev202612_session/);
     assert.match(CANDIDATE_LOOKBACK_SQL, /MIN\(started_at\)/);
@@ -184,6 +175,9 @@ describe('event vs session breakdown plans', () => {
     const history = eventTableRange('session-history', { periodStart, stop, now, minStartedAt: started });
     assert.deepEqual(history, { start: started, end: now + 1 });
     assert.ok(history && history.start > 0);
+    const zombie = Date.parse('2026-12-20T00:00:00Z');
+    const clamped = eventTableRange('session-history', { periodStart, stop, now, minStartedAt: zombie });
+    assert.deepEqual(clamped, { start: periodStart - SESSION_MAX_SPAN_MS, end: now + 1 });
     assert.deepEqual(
       eventTableRange('unbounded', { periodStart, stop, now, minStartedAt: started }),
       { start: 0, end: stop },

@@ -61,6 +61,7 @@ export function BottomInsightsCard({
   isPublic = false,
   publicToken,
   goalsOnly = false,
+  ready = true,
 }: {
   site: SiteRecord;
   period: string;
@@ -73,6 +74,7 @@ export function BottomInsightsCard({
   isPublic?: boolean;
   publicToken?: string;
   goalsOnly?: boolean;
+  ready?: boolean;
 }) {
   const { lang, t } = useI18n();
 
@@ -105,6 +107,7 @@ export function BottomInsightsCard({
   const filtersKey = JSON.stringify(filters);
 
   useEffect(() => {
+    if (!ready) return;
     let alive = true;
     setLoadingTab(true);
 
@@ -177,7 +180,7 @@ export function BottomInsightsCard({
     return () => {
       alive = false;
     };
-  }, [activeTab, site.site_id, period, filtersKey, verdictFilter, isPublic, publicToken]);
+  }, [activeTab, site.site_id, period, filtersKey, verdictFilter, isPublic, publicToken, ready]);
 
   const handleSelectFunnel = async (f: SavedFunnel) => {
     setSelectedFunnelId(f.funnel_id);

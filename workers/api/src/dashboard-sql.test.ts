@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { reportBreakdown, reportBuckets, reportInput, reportMetrics } from './plausible-report.ts';
-import type { Filter, Period } from './queries.ts';
+import { parsePeriod, type Filter, type Period } from './queries.ts';
 
 const SITE = 'site1';
 const T0 = Date.UTC(2026, 11, 23, 0, 0, 0);
@@ -218,8 +218,22 @@ describe('generated report SQL on node:sqlite', () => {
     const visitScan = await reportInput(d1, SITE, dayPeriod, [], true);
     assert.ok(visitScan);
     assert.match(visitScan.sql, /INDEXED BY idx_ev202612_site_ts/);
-    assert.match(visitScan.sql, /INNER JOIN candidates c/);
+    assert.match(visitScan.sql, /t\.session_id IN \(SELECT session_id FROM candidates\)/);
+    assert.doesNotMatch(visitScan.sql, /INNER JOIN candidates/);
     assert.doesNotMatch(visitScan.sql, /idx_ev202612_session/);
+  });
+
+  it('keeps a linear site_ts plan without stats (no candidates-outer nested loop)', async () => {
+    const sqlite = seed();
+    const d1 = sqliteD1(sqlite);
+    const visitScan = await reportInput(d1, SITE, dayPeriod, [], true);
+    assert.ok(visitScan);
+    const plan = await d1.prepare(`EXPLAIN QUERY PLAN WITH ${visitScan.sql} SELECT 1 FROM raw LIMIT 1`)
+      .bind(...visitScan.args).all<{ detail: string }>();
+    const details = plan.results.map((r) => r.detail).join('\n');
+    assert.match(details, /idx_ev202612_site_ts/);
+    assert.doesNotMatch(details, /SCAN c[\s\S]*SEARCH t USING INDEX idx_ev202612_site_ts/);
+    assert.doesNotMatch(details, /idx_ev202612_session/);
   });
 
   it('runs overview and breakdowns with entry_page/exit_page filters', async () => {
@@ -258,9 +272,23 @@ describe('generated report SQL on node:sqlite', () => {
 
     const hourly = overview(await reportMetrics(d1, SITE, dayPeriod, reportBuckets(dayPeriod, 'hour'), []));
     assert.equal(hourly[0].visits, 2);
+
+    const p24 = parsePeriod('24h', 'UTC', NOW);
+    assert.equal(p24.subDay, true);
+    assert.equal(p24.start, '2026-12-22');
+    assert.equal(p24.end, '2026-12-23');
+    const current24: LegacyReport = { reportMetrics, reportBreakdown };
+    const cases24 = [
+      { name: '24h overview', run: (mod: LegacyReport) => mod.reportMetrics(d1, SITE, p24, reportBuckets(p24, 'total'), []) },
+      { name: '24h page', run: (mod: LegacyReport) => mod.reportBreakdown(d1, SITE, 'page', p24, 10, []) },
+      { name: '24h source', run: (mod: LegacyReport) => mod.reportBreakdown(d1, SITE, 'source', p24, 10, []) },
+    ];
+    for (const c of cases24) {
+      assertSameReport(`${c.name} vs 4689980`, await c.run(current24), await c.run(deployed));
+    }
   });
 
-  it('serves unfiltered page and source from rollups when every local day is covered', async () => {
+  it('does not serve rollup page/source numbers that differ from live 4689980', async () => {
     const sqlite = seed();
     sqlite.prepare(`
       INSERT INTO rollup_site_daily (site_id, day, pv, uv, sessions) VALUES (?, ?, 1, 1, 1)
@@ -276,52 +304,11 @@ describe('generated report SQL on node:sqlite', () => {
       VALUES (?, ?, 'newsletter', '', '', 4, 3, 2, 0, 0, 4, 3)
     `).run(SITE, '2026-12-23');
     const d1 = sqliteD1(sqlite);
-
     const pages = await reportBreakdown(d1, SITE, 'page', dayPeriod, 10, []);
-    assert.deepEqual(breakdown(pages), [{ key: '/rolled', uv: 6, pv: 7, visits: 8 }]);
-    assert.equal(pages[0].path, '/rolled');
-    assert.equal(pages[0].pv_clean, 7);
-    assert.equal(pages[0].uv_clean, 6);
-
+    assert.equal(pages.some((r) => r.key === '/rolled'), false);
+    assertSameReport('page ignores rollup', pages, await deployed.reportBreakdown(d1, SITE, 'page', dayPeriod, 10, []));
     const sources = await reportBreakdown(d1, SITE, 'source', dayPeriod, 10, []);
-    assert.deepEqual(breakdown(sources), [{ key: 'newsletter', uv: 3, pv: 4, visits: 2 }]);
-  });
-
-  it('falls back to the live scan when a rollup day is missing or a filter is present', async () => {
-    const sqlite = seed();
-    sqlite.prepare(`
-      INSERT INTO rollup_page_daily
-        (site_id, day, hostname, path, pv, uv, sessions, bounces, total_duration_ms, pv_clean, uv_clean)
-      VALUES (?, ?, 'ex.com', '/rolled', 10, 9, 8, 1, 5000, 7, 6)
-    `).run(SITE, '2026-12-23');
-    sqlite.prepare(`
-      INSERT INTO rollup_source_daily
-        (site_id, day, source, medium, campaign, pv, uv, sessions, conversions, revenue_usd, pv_clean, uv_clean)
-      VALUES (?, ?, 'newsletter', '', '', 4, 3, 2, 0, 0, 4, 3)
-    `).run(SITE, '2026-12-23');
-    const d1 = sqliteD1(sqlite);
-
-    const missingPages = await reportBreakdown(d1, SITE, 'page', dayPeriod, 10, []);
-    assert.equal(missingPages.some((r) => r.key === '/rolled'), false);
-    assertSameReport('page without site rollup', missingPages, await deployed.reportBreakdown(d1, SITE, 'page', dayPeriod, 10, []));
-
-    sqlite.prepare(`
-      INSERT INTO rollup_site_daily (site_id, day, pv, uv, sessions) VALUES (?, ?, 1, 1, 1)
-    `).run(SITE, '2026-12-23');
-    const filtered = await reportBreakdown(d1, SITE, 'page', dayPeriod, 10, [filter('source', 'twitter')]);
-    assert.equal(filtered.some((r) => r.key === '/rolled'), false);
-    assertSameReport(
-      'page with source filter',
-      filtered,
-      await deployed.reportBreakdown(d1, SITE, 'page', dayPeriod, 10, [filter('source', 'twitter')]),
-    );
-
-    const filteredSource = await reportBreakdown(d1, SITE, 'source', dayPeriod, 10, [filter('entry_page', '/landing')]);
-    assert.equal(filteredSource.some((r) => r.key === 'newsletter'), false);
-    assertSameReport(
-      'source with entry_page filter',
-      filteredSource,
-      await deployed.reportBreakdown(d1, SITE, 'source', dayPeriod, 10, [filter('entry_page', '/landing')]),
-    );
+    assert.equal(sources.some((r) => r.key === 'newsletter'), false);
+    assertSameReport('source ignores rollup', sources, await deployed.reportBreakdown(d1, SITE, 'source', dayPeriod, 10, []));
   });
 });

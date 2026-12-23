@@ -184,11 +184,10 @@ console 与 API Worker 的仪表盘 SELECT 走
 用 wrangler 或应用代码去开。打开之后这些读可以落到副本；ingest/consumer 的
 写，以及鉴权（`/api/me`、token 的 `last_used_at`）仍走主库绑定。
 
-无筛选的页面/来源卡片在该时段每个本地日历日都已有 `rollup_site_daily` 行时，
-读现有的小时 rollup。没有新迁移，也不改 cron。若今天的站点 rollup 行还不存在
-（午夜后第一次 `:05` 之前，或还没有事件分表），这些卡片回退到
-`idx_ev*_site_ts` 实时扫描。概览、小时趋势、国家、浏览器，以及任何带筛选的
-查询始终走这条实时路径。今天的 rollup 页面/来源数字最多大约滞后一小时。
+仪表盘报表通过 `idx_ev*_site_ts`（`site_id`, `ts`）扫描事件，再用
+`IN (SELECT session_id FROM candidates)` 限制候选会话。没有新迁移，也不改
+cron。headline 数字仍走实时路径（定义与之前相同）；页面/来源不用每日
+rollup，因为那些表对不上实时的 visits、机器人排除和 entry/exit。
 
 然后部署提供仪表盘的 Worker：
 
