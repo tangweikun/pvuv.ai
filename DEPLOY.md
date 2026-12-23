@@ -187,6 +187,30 @@ migrations are skipped ("No migrations to apply"). New monthly
 `events_YYYYMM` partitions are created automatically by the consumer as time
 passes, so no manual action is needed there.
 
+Dashboard period queries look up sessions by `last_active_at`. After pulling
+a release that includes `migrations/0023_sessions_last_active_index.sql`,
+apply it on the remote database (`npm run db:migrate:remote`) **before or
+with** the worker deploy so those queries can use the index. Creating the
+index is a write against D1; do it in a maintenance window on a large
+`sessions` table.
+
+### D1 read replication (dashboard reads)
+
+The console and API workers issue dashboard SELECTs through
+`env.DB.withSession('first-unconstrained')`. That is a no-op on the primary
+until you enable **read replication** on the `pvuv-db` database in the
+Cloudflare dashboard (D1 → database → Settings). Do not enable it from
+wrangler or from application code. After it is on, those reads can land on a
+replica; ingest/consumer writes and auth (`/api/me`, token `last_used_at`)
+still use the primary binding.
+
+Then deploy the workers that serve the dashboard:
+
+```bash
+npm run deploy:api
+npm run deploy:console
+```
+
 ## 7. Deploy the Workers, then set secrets
 
 ```bash

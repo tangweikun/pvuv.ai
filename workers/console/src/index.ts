@@ -19,8 +19,10 @@
  * reuse the api worker's query layer against the same D1.
  */
 
-import { parsePeriod, siteTimezone, overview, sitesSummary, realtime, timeseries, breakdown, quality, alerts, anomalies, funnel, funnelDropoff, traffic, onlineVisitors, visitorsList, visitorProfile, ranking, adguardImpact, edge, vitals, conversionTiming, ApiError, FILTERABLE, type Filter, type FunnelStep } from '../../api/src/queries';
+import { parsePeriod, overview, sitesSummary, realtime, timeseries, breakdown, quality, alerts, anomalies, funnel, funnelDropoff, traffic, onlineVisitors, visitorsList, visitorProfile, ranking, adguardImpact, edge, vitals, conversionTiming, ApiError, FILTERABLE, type Filter, type FunnelStep } from '../../api/src/queries';
 import { onlineDashboard, onlineFilterDimensions } from '../../api/src/online-dashboard';
+import { withReadSession } from '../../api/src/d1-session';
+import { cachedDashboardJson, dashboardQueryKey } from '../../api/src/dashboard-cache';
 import { parseBotDirectory } from '../../../shared/botdir';
 import { createToken } from '../../../shared/tokens';
 import { verifySession, SESSION_COOKIE } from '../../api/src/auth';
@@ -273,21 +275,26 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     const match = site?.public_token
       ? (await hmacSign(env.HMAC_KEY, tok)) === (await hmacSign(env.HMAC_KEY, site.public_token)) : false;
     if (!site || site.status !== 'active' || !match) throw new ApiError(404, 'not found');
+    const db = withReadSession(env.DB);
     const period = parsePeriod(url.searchParams.get('period'), site.timezone || 'UTC');
     const q = url.searchParams;
+    const cacheKey = dashboardQueryKey(q);
     let resp: Response | null = null;
     if (resource === 'meta') resp = json({ name: site.name, timezone: site.timezone });
-    else if (resource === 'overview') resp = json(await overview(env.DB, siteId, period));
-    else if (resource === 'timeseries') resp = json(await timeseries(env.DB, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day'));
-    else if (resource === 'quality') resp = json(await quality(env.DB, siteId, period));
-    else if (resource === 'vitals') resp = json(await vitals(env.DB, siteId, period));
+    else if (resource === 'overview') {
+      resp = json(await cachedDashboardJson('overview', siteId, cacheKey, () => overview(db, siteId, period)));
+    } else if (resource === 'timeseries') {
+      resp = json(await cachedDashboardJson('timeseries', siteId, cacheKey,
+        () => timeseries(db, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day')));
+    } else if (resource === 'quality') resp = json(await quality(db, siteId, period));
+    else if (resource === 'vitals') resp = json(await vitals(db, siteId, period));
     else if (resource === 'breakdown') {
       const dim = q.get('dim') ?? 'page';
       // aggregate dimensions only — nothing session/visitor-granular
       if (!['page', 'source', 'channel', 'country', 'device'].includes(dim)) throw new ApiError(400, 'dim not public');
       const channel = dim === 'source' ? q.get('channel') : null;
-      resp = json(await breakdown(env.DB, siteId, dim, period, parseInt(q.get('limit') ?? '20', 10), null,
-        channel ? [{ dim: 'channel', value: channel }] : []));
+      resp = json(await cachedDashboardJson('breakdown', siteId, cacheKey, () => breakdown(db, siteId, dim, period, parseInt(q.get('limit') ?? '20', 10), null,
+        channel ? [{ dim: 'channel', value: channel }] : [])));
     }
     if (!resp) throw new ApiError(404, 'not found');
     // modest shared cache: public pages may be embedded/linked widely
@@ -765,24 +772,33 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     const site = await env.DB.prepare('SELECT owner_id, timezone FROM sites WHERE site_id = ?').bind(siteId).first<{ owner_id: string; timezone: string }>();
     if (!site || site.owner_id !== user) throw new ApiError(403, 'not your site');
 
-    // period resolved in the site's own timezone (rollups are keyed on it)
+    // Dashboard aggregates use a D1 read session (replicas, once enabled) and
+    // a 45s cache. Auth/ownership above stays on the primary binding.
+    const db = withReadSession(env.DB);
     const period = parsePeriod(url.searchParams.get('period'), site.timezone || 'UTC');
     const q = url.searchParams;
+    const cacheKey = dashboardQueryKey(q);
     const filters = parseFilters(q.get('filters'), resource === 'online_dashboard' ? onlineFilterDimensions : FILTERABLE);
-    if (resource === 'online_dashboard') return json(await onlineDashboard(env.DB, siteId, period.now, period.tz, filters));
-    if (resource === 'realtime') return json(await realtime(env.DB, siteId, Date.now(), undefined, url.searchParams.get('summary') !== '1'));
-    if (resource === 'overview') return json(await overview(env.DB, siteId, period, filters));
-    if (resource === 'timeseries') return json(await timeseries(env.DB, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day', filters));
-    if (resource === 'breakdown') {
-      return json(await breakdown(env.DB, siteId, q.get('dim') ?? 'page', period, parseInt(q.get('limit') ?? '20', 10), q.get('key'), filters));
+    if (resource === 'online_dashboard') return json(await onlineDashboard(db, siteId, period.now, period.tz, filters));
+    if (resource === 'realtime') return json(await realtime(db, siteId, Date.now(), undefined, url.searchParams.get('summary') !== '1'));
+    if (resource === 'overview') {
+      return json(await cachedDashboardJson('overview', siteId, cacheKey, () => overview(db, siteId, period, filters)));
     }
-    if (resource === 'quality') return json(await quality(env.DB, siteId, period, filters));
-    if (resource === 'vitals') return json(await vitals(env.DB, siteId, period, filters));
-    if (resource === 'ctit') return json(await conversionTiming(env.DB, siteId, period));
-    if (resource === 'adguard') return json(await adguardImpact(env.DB, siteId, period));
-    if (resource === 'edge') return json(await edge(env.DB, siteId, period));
-    if (resource === 'alerts') return json(await alerts(env.DB, siteId, period, filters));
-    if (resource === 'anomalies') return json(await anomalies(env.DB, siteId));
+    if (resource === 'timeseries') {
+      return json(await cachedDashboardJson('timeseries', siteId, cacheKey,
+        () => timeseries(db, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day', filters)));
+    }
+    if (resource === 'breakdown') {
+      return json(await cachedDashboardJson('breakdown', siteId, cacheKey,
+        () => breakdown(db, siteId, q.get('dim') ?? 'page', period, parseInt(q.get('limit') ?? '20', 10), q.get('key'), filters)));
+    }
+    if (resource === 'quality') return json(await quality(db, siteId, period, filters));
+    if (resource === 'vitals') return json(await vitals(db, siteId, period, filters));
+    if (resource === 'ctit') return json(await conversionTiming(db, siteId, period));
+    if (resource === 'adguard') return json(await adguardImpact(db, siteId, period));
+    if (resource === 'edge') return json(await edge(db, siteId, period));
+    if (resource === 'alerts') return json(await alerts(db, siteId, period, filters));
+    if (resource === 'anomalies') return json(await anomalies(db, siteId));
     if (resource === 'funnel' || resource === 'funnel_dropoff') {
       const fsteps = await resolveFunnelSteps(env.DB, siteId, q);
       if (resource === 'funnel_dropoff') {

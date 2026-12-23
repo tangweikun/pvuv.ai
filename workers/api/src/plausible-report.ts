@@ -2,6 +2,7 @@ import { SESSION_IDLE_MS } from '../../../shared/ids';
 import { RESERVED_EVENTS_SQL } from '../../../shared/events';
 import { addDays, dayStr, localMidnightUtc, localYMD, tzOffsetMs, weekdayMon0 } from '../../../shared/tz';
 import { type Period, type Filter, eventTables, ApiError } from './queries';
+import { canBreakdownFromSessions, LEGACY_TAB_SQL, sessionVisitCtes } from './dashboard-opt';
 
 export interface ReportBucket {
   start: number;
@@ -108,36 +109,32 @@ export interface ReportRow {
   total_revenue: number | null;
 }
 
-// Keep reconstructing visits from ordinary events before filtering for a page
-// or a goal. A hidden event still determines the visit's duration and bounce.
-export async function reportInput(db: D1Database, siteId: string, period: Period, filters: Filter[], reconstruct = true) {
-  const stop = Math.min(period.endTs, period.now + 1);
-  if (stop <= period.startTs) return null;
-  const vv: unknown[] = [];
-  const visitFilters = clauses(filters,visitPageDimensions,vv);
-  reconstruct ||= visitFilters.length > 0;
-  const tables = await eventTables(db, reconstruct ? 0 : period.startTs, stop);
-  if (!tables.length) return null;
-  const sv: unknown[] = [], ev: unknown[] = [];
-  const sessionFilters = clauses(filters, sessionDimensions, sv);
-  const eventFilters = clauses(filters, eventDimensions, ev);
-  const pvRequired = filters.some(f => Object.hasOwn(eventDimensions,f.dim));
-  const goals = filters.filter(f => f.dim === 'goal');
-  const goalBinds: unknown[] = [];
-  const goalFilters = clauses(goals, {goal: 'e.event'}, goalBinds);
-  const base = tables.map(table => `
-    SELECT t.id,t.site_id,t.visitor_id,t.session_id,t.ts,t.event,t.path,t.hostname,t.duration_ms,t.scroll_depth,
-           t.verdict,t.browser,t.os,t.region,t.city,t.utm_source,t.utm_term,t.utm_content,
-           t.ft_source,t.ft_medium,t.ft_campaign,t.revenue_usd,t.revenue,t.currency
-    FROM candidates c CROSS JOIN ${table} t INDEXED BY idx_ev${table.slice(7)}_session
-       ON t.session_id=c.session_id AND t.site_id=c.site_id
-    WHERE t.ts<=? ${reconstruct ? '' : 'AND t.ts>=?'}`).join(' UNION ALL ');
-  const sql = `
-    candidates AS MATERIALIZED (
-      SELECT * FROM sessions WHERE site_id=? AND started_at<? AND last_active_at>=?
-        ${sessionFilters.length ? ' AND '+sessionFilters.join(' AND ') : ''}
-    ), raw AS MATERIALIZED (${base})
-    ${reconstruct ? `, normal AS (
+const legacyTabCache = new Map<string, { at: number; needed: boolean }>();
+const legacyTabInflight = new Map<string, Promise<boolean>>();
+const LEGACY_TAB_TTL_MS = 60_000;
+
+/** True when this site still has tab-scoped sessions that reports must split. */
+export async function siteNeedsTabReconstruction(db: D1Database, siteId: string): Promise<boolean> {
+  const hit = legacyTabCache.get(siteId);
+  if (hit && Date.now() - hit.at < LEGACY_TAB_TTL_MS) return hit.needed;
+  const pending = legacyTabInflight.get(siteId);
+  if (pending) return pending;
+  const work = (async () => {
+    try {
+      const row = await db.prepare(LEGACY_TAB_SQL).bind(siteId, SESSION_IDLE_MS).first<{ ok: number }>();
+      const needed = !!row;
+      legacyTabCache.set(siteId, { at: Date.now(), needed });
+      return needed;
+    } finally {
+      legacyTabInflight.delete(siteId);
+    }
+  })();
+  legacyTabInflight.set(siteId, work);
+  return work;
+}
+
+function legacyTabCtes(visitFilters: string[]): string {
+  return `, normal AS (
       SELECT *,LAG(ts) OVER(PARTITION BY session_id ORDER BY ts,id) AS previous
       FROM raw WHERE event NOT IN ${engagement} AND event<>'identify' AND verdict NOT IN ('bot','crawler')
     ), numbered AS MATERIALIZED (
@@ -179,15 +176,53 @@ export async function reportInput(db: D1Database, siteId: string, period: Period
       FROM visits v JOIN candidates c USING(session_id)
       LEFT JOIN tab_parts t USING(session_id,visit_no)
       LEFT JOIN split_dwell d USING(session_id,visit_no)
-    )` : ''}, eligible AS MATERIALIZED (
-      SELECT e.* FROM ${reconstruct ? 'numbered' : 'raw'} e WHERE e.ts>=? AND e.ts<?
-        ${reconstruct ? '' : `AND e.event NOT IN ${engagement} AND e.event<>'identify' AND e.verdict NOT IN ('bot','crawler')`}
+    )`;
+}
+
+// Keep reconstructing visits from ordinary events before filtering for a page
+// or a goal. A hidden event still determines the visit's duration and bounce.
+// Sites with no leftover tab-scoped sessions skip that scan: visits come from
+// the sessions row, and events are limited to the requested period.
+export async function reportInput(db: D1Database, siteId: string, period: Period, filters: Filter[], reconstruct = true) {
+  const stop = Math.min(period.endTs, period.now + 1);
+  if (stop <= period.startTs) return null;
+  const vv: unknown[] = [];
+  const visitFilters = clauses(filters,visitPageDimensions,vv);
+  const needVisits = reconstruct || visitFilters.length > 0;
+  const splitTabs = needVisits && await siteNeedsTabReconstruction(db, siteId);
+  const tables = await eventTables(db, splitTabs ? 0 : period.startTs, stop);
+  if (!tables.length) return null;
+  const sv: unknown[] = [], ev: unknown[] = [];
+  const sessionFilters = clauses(filters, sessionDimensions, sv);
+  const eventFilters = clauses(filters, eventDimensions, ev);
+  const pvRequired = filters.some(f => Object.hasOwn(eventDimensions,f.dim));
+  const goals = filters.filter(f => f.dim === 'goal');
+  const goalBinds: unknown[] = [];
+  const goalFilters = clauses(goals, {goal: 'e.event'}, goalBinds);
+  const base = tables.map(table => `
+    SELECT t.id,t.site_id,t.visitor_id,t.session_id,t.ts,t.event,t.path,t.hostname,t.duration_ms,t.scroll_depth,
+           t.verdict,t.browser,t.os,t.region,t.city,t.utm_source,t.utm_term,t.utm_content,
+           t.ft_source,t.ft_medium,t.ft_campaign,t.revenue_usd,t.revenue,t.currency
+    FROM candidates c CROSS JOIN ${table} t INDEXED BY idx_ev${table.slice(7)}_session
+       ON t.session_id=c.session_id AND t.site_id=c.site_id
+    WHERE t.ts<=? ${splitTabs ? '' : 'AND t.ts>=?'}`).join(' UNION ALL ');
+  const visitSql = !needVisits ? ''
+    : splitTabs ? legacyTabCtes(visitFilters)
+    : sessionVisitCtes(visitFilters.join(' AND '));
+  const sql = `
+    candidates AS MATERIALIZED (
+      SELECT * FROM sessions WHERE site_id=? AND last_active_at>=? AND started_at<?
+        ${sessionFilters.length ? ' AND '+sessionFilters.join(' AND ') : ''}
+    ), raw AS MATERIALIZED (${base})
+    ${visitSql}, eligible AS MATERIALIZED (
+      SELECT e.${splitTabs ? '*' : '*, 0 AS visit_no'} FROM ${splitTabs ? 'numbered' : 'raw'} e WHERE e.ts>=? AND e.ts<?
+        ${splitTabs ? '' : `AND e.event NOT IN ${engagement} AND e.event<>'identify' AND e.verdict NOT IN ('bot','crawler')`}
         ${eventFilters.length ? ' AND '+eventFilters.join(' AND ') : ''}
         ${visitFilters.length ? ' AND EXISTS(SELECT 1 FROM visits v WHERE v.session_id=e.session_id AND v.visit_no=e.visit_no)' : ''}
     ), matching AS MATERIALIZED (
       SELECT e.* FROM eligible e ${goalFilters.length ? 'WHERE '+conversion+' AND '+goalFilters.join(' AND ') : ''}
     )`;
-  return {sql, args: [siteId,stop,period.startTs,...sv,...tables.flatMap(()=>reconstruct ? [period.now] : [period.now,period.startTs]),
+  return {sql, args: [siteId,period.startTs,stop,...sv,...tables.flatMap(()=>splitTabs ? [period.now] : [period.now,period.startTs]),
     ...vv,period.startTs,stop,...ev,...goalBinds],
     matchingVisit: pvRequired || goals.length > 0, hasGoal: goals.length > 0};
 }
@@ -288,6 +323,111 @@ export function reportRevenue(amount: number | null, sales: number, currency: st
     ? {...total, amount: Math.round(100 * total.amount / sales) / 100} : null};
 }
 
+type BreakdownRaw = {
+  key: string; uv: number; pv: number; events: number; pv_clean: number; uv_clean: number;
+  sales: number; total: number | null; currency: string | null; revenue: number;
+  denominator: number; group_denominator: number; visits?: number; bounces?: number; bounce_sessions?: number;
+  visit_uv?: number; visit_duration?: number; total_duration_ms?: number;
+  time_on_page?: number; scroll_depth?: number; exit_pageviews?: number;
+};
+
+function mapBreakdownRows(
+  dim: string, rows: BreakdownRaw[], hasGoal: boolean,
+) {
+  const isPages = dim === 'page';
+  const isEntryExit = dim === 'entry_page' || dim === 'exit_page';
+  const isExit = dim === 'exit_page';
+  return rows.map(r => {
+    const uv = isEntryExit ? r.visit_uv ?? 0 : r.uv;
+    return {
+      key: r.key, ...(isPages ? {path:r.key} : {}), uv, pv: r.pv, events: r.events,
+      pv_clean: r.pv_clean, uv_clean: r.uv_clean, sessions: r.visits ?? null, bounces: r.bounces ?? null,
+      bounce_rate_percent: r.bounce_sessions ? Math.round(100 * (r.bounces ?? 0) / r.bounce_sessions) : null,
+      views_per_visit: r.visits ? Math.round(100 * r.pv / r.visits) / 100 : null,
+      visit_duration: r.visit_duration ?? null, percentage: reportPercent(uv,r.denominator),
+      ...(isExit ? {exit_rate:reportPercent(r.visits ?? 0,r.exit_pageviews)} : {}),
+      ...(isPages ? {total_duration_ms:r.total_duration_ms ?? null, time_on_page:r.time_on_page ?? null, scroll_depth:r.scroll_depth ?? null} : {}),
+      ...(dim === 'goal' || hasGoal ? {
+        conversion_rate: reportPercent(r.uv,r.denominator),
+        group_conversion_rate: reportPercent(r.uv, dim === 'goal' ? r.denominator : r.group_denominator),
+        revenue: r.revenue, ...reportRevenue(r.total,r.sales,r.currency),
+      } : {}),
+    };
+  });
+}
+
+/**
+ * Source/country/device (and the other session-keyed dims) without an event
+ * filter: pageviews/visitors still come from period events so the counts stay
+ * period-clipped, but visits, bounce and duration are read from sessions —
+ * no tab reconstruction and no cross-month event scan.
+ */
+async function sessionDimensionBreakdown(
+  db: D1Database, siteId: string, dim: string, period: Period, limit: number, filters: Filter[],
+) {
+  const stop = Math.min(period.endTs, period.now + 1);
+  if (stop <= period.startTs) return [];
+  const tables = await eventTables(db, period.startTs, stop);
+  if (!tables.length) return [];
+  const sv: unknown[] = [];
+  const sessionFilters = clauses(filters, sessionDimensions, sv);
+  const key = groupedDimensions[dim];
+  const base = tables.map(table => `
+    SELECT t.visitor_id,t.session_id,t.ts,t.event,t.verdict,t.revenue,t.revenue_usd,t.currency
+    FROM candidates c CROSS JOIN ${table} t INDEXED BY idx_ev${table.slice(7)}_session
+       ON t.session_id=c.session_id AND t.site_id=c.site_id
+    WHERE t.ts>=? AND t.ts<? AND t.event NOT IN ${engagement} AND t.event<>'identify'
+      AND t.verdict NOT IN ('bot','crawler')`).join(' UNION ALL ');
+  const result = await db.prepare(`
+    WITH candidates AS MATERIALIZED (
+      SELECT * FROM sessions WHERE site_id=? AND last_active_at>=? AND started_at<?
+        ${sessionFilters.length ? ' AND '+sessionFilters.join(' AND ') : ''}
+    ), eligible AS MATERIALIZED (${base}),
+    base AS (
+      SELECT ${key} AS key,e.* FROM eligible e JOIN candidates c USING(session_id)
+    ), denominator AS (
+      SELECT COUNT(DISTINCT visitor_id) AS n FROM eligible
+    ), group_denominator AS (
+      SELECT key,COUNT(DISTINCT visitor_id) AS n FROM base GROUP BY key
+    ), events_by_key AS (
+      SELECT b.key,COUNT(DISTINCT b.visitor_id) AS uv,
+        SUM(b.event='pageview') AS pv, COUNT(*) AS events,
+        SUM(b.verdict NOT IN ('bot','crawler') AND b.event='pageview') AS pv_clean,
+        COUNT(DISTINCT b.visitor_id) AS uv_clean,
+        COUNT(b.revenue) AS sales,SUM(b.revenue) AS total,
+        CASE WHEN COUNT(DISTINCT CASE WHEN b.revenue IS NOT NULL THEN UPPER(COALESCE(b.currency,'USD')) END)=1
+          THEN MAX(CASE WHEN b.revenue IS NOT NULL THEN UPPER(COALESCE(b.currency,'USD')) END) END AS currency,
+        COALESCE(SUM(b.revenue_usd),0) AS revenue
+      FROM base b
+      WHERE b.key IS NOT NULL AND b.key<>''
+      GROUP BY b.key
+    ), visits_by_key AS (
+      SELECT ${key} AS key,COUNT(*) AS visits,COUNT(DISTINCT c.visitor_id) AS uv
+      FROM candidates c
+      WHERE c.started_at<? AND COALESCE(c.last_pageview_at, c.last_active_at)>=?
+      GROUP BY ${key}
+    ), pvuv_by_key AS (
+      SELECT ${key} AS key,COUNT(*) AS bounce_sessions,
+        SUM(COALESCE(c.is_bounce,0)) AS bounces,
+        ROUND(AVG(CASE WHEN c.last_pageview_at IS NOT NULL THEN c.last_pageview_at-c.started_at END)/1000.0) AS visit_duration
+      FROM candidates c
+      WHERE c.started_at<? AND c.started_at>=?
+      GROUP BY ${key}
+    )
+    SELECT e.*, d.n AS denominator,g.n AS group_denominator,
+      v.visits,v.uv AS visit_uv,q.bounce_sessions,q.bounces,q.visit_duration
+    FROM events_by_key e CROSS JOIN denominator d
+      JOIN group_denominator g USING(key)
+      LEFT JOIN visits_by_key v USING(key) LEFT JOIN pvuv_by_key q USING(key)
+    ORDER BY e.uv DESC, e.pv DESC,e.key LIMIT ?
+  `).bind(
+    siteId, period.startTs, stop, ...sv,
+    ...tables.flatMap(() => [period.startTs, stop]),
+    stop, period.startTs, stop, period.startTs, limit,
+  ).all<BreakdownRaw>();
+  return mapBreakdownRows(dim, result.results, false);
+}
+
 /** Dimension rows use the same activity and filters as the headline. */
 export async function reportBreakdown(
   db: D1Database, siteId: string, dim: string, period: Period, limit: number, filters: Filter[],
@@ -296,6 +436,9 @@ export async function reportBreakdown(
   const isEntryExit = dim === 'entry_page' || dim === 'exit_page';
   const isExit = dim === 'exit_page';
   const includeVisits = isPages || isEntryExit || ['source','channel','referrer','utm_campaign','utm_medium','country','device'].includes(dim);
+  if (canBreakdownFromSessions(dim, filters) && !(await siteNeedsTabReconstruction(db, siteId))) {
+    return sessionDimensionBreakdown(db, siteId, dim, period, limit, filters);
+  }
   const input = await reportInput(db, siteId, period, filters, includeVisits);
   if (!input) return [];
   const key = groupedDimensions[dim];
@@ -361,28 +504,6 @@ export async function reportBreakdown(
       ${isPages ? 'LEFT JOIN measured_pages p USING(key)' : ''}
     ORDER BY ${isEntryExit ? 'v.uv' : 'e.uv'} DESC, e.pv DESC,e.key LIMIT ?
   `).bind(...input.args,...(includeVisits ? [Math.min(period.endTs,period.now+1),period.startTs,Math.min(period.endTs,period.now+1),period.startTs] : []),
-    ...(isPages ? [period.startTs,Math.min(period.endTs,period.now+1)] : []),limit).all<{
-      key: string; uv: number; pv: number; events: number; pv_clean: number; uv_clean: number;
-      sales: number; total: number | null; currency: string | null; revenue: number;
-      denominator: number; group_denominator: number; visits?: number; bounces?: number; bounce_sessions?: number;
-      visit_uv?: number; visit_duration?: number; total_duration_ms?: number;
-      time_on_page?: number; scroll_depth?: number; exit_pageviews?: number;
-    }>();
-  return result.results.map(r => {
-    const uv = isEntryExit ? r.visit_uv ?? 0 : r.uv;
-    return {
-      key: r.key, ...(isPages ? {path:r.key} : {}), uv, pv: r.pv, events: r.events,
-      pv_clean: r.pv_clean, uv_clean: r.uv_clean, sessions: r.visits ?? null, bounces: r.bounces ?? null,
-      bounce_rate_percent: r.bounce_sessions ? Math.round(100 * (r.bounces ?? 0) / r.bounce_sessions) : null,
-      views_per_visit: r.visits ? Math.round(100 * r.pv / r.visits) / 100 : null,
-      visit_duration: r.visit_duration ?? null, percentage: reportPercent(uv,r.denominator),
-      ...(isExit ? {exit_rate:reportPercent(r.visits ?? 0,r.exit_pageviews)} : {}),
-      ...(isPages ? {total_duration_ms:r.total_duration_ms ?? null, time_on_page:r.time_on_page ?? null, scroll_depth:r.scroll_depth ?? null} : {}),
-      ...(dim === 'goal' || input.hasGoal ? {
-        conversion_rate: reportPercent(r.uv,r.denominator),
-        group_conversion_rate: reportPercent(r.uv, dim === 'goal' ? r.denominator : r.group_denominator),
-        revenue: r.revenue, ...reportRevenue(r.total,r.sales,r.currency),
-      } : {}),
-    };
-  });
+    ...(isPages ? [period.startTs,Math.min(period.endTs,period.now+1)] : []),limit).all<BreakdownRaw>();
+  return mapBreakdownRows(dim, result.results, input.hasGoal);
 }

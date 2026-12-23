@@ -6,6 +6,25 @@ All notable changes to this project are documented here. The format follows
 breaking changes, always with a D1 migration and upgrade notes in
 [`DEPLOY.md`](https://github.com/qiayue/pvuv.ai/blob/main/DEPLOY.md)).
 
+## [Unreleased]
+
+### Analytics
+- Dashboard overview, timeseries and breakdown queries use a D1 read session
+  (`withSession('first-unconstrained')`) so they can hit replicas once read
+  replication is enabled on `pvuv-db`. Writes and auth stay on the primary
+  binding. Enable replication in the D1 settings UI — it is not turned on by
+  this change.
+- 45-second server-side cache for overview / timeseries / breakdown, keyed by
+  site and query string after auth. Realtime stays live. Failed responses are
+  not cached.
+- Sites without leftover tab-scoped sessions skip the cross-month event scan
+  and visit reconstruction; source / country / device breakdowns without an
+  event-level filter read visit metrics from `sessions`.
+- Migration `0023_sessions_last_active_index.sql` adds
+  `sessions(site_id, last_active_at)` so period windows do not scan a site's
+  full session history. Apply with `npm run db:migrate:remote` when you are
+  ready; this release does not apply it for you.
+
 ## [0.1.0] — 2026-11-03
 
 First open-source release: a self-hosted, Cloudflare Workers + D1 deployment of

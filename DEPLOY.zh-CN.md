@@ -171,6 +171,26 @@ rollup、会话/访客画像、聚簇标记表、异常报告表，以及 `ai_re
 `instance_settings`。以后再跑也安全，已应用的迁移会跳过（显示 "No migrations
 to apply"）。之后每个月的 `events_YYYYMM` 分表由 consumer 自动创建，无需手动。
 
+仪表盘按时间段查会话时会用到 `last_active_at`。如果你拉到了包含
+`migrations/0023_sessions_last_active_index.sql` 的版本，请用
+`npm run db:migrate:remote` **在部署 Worker 之前或同时**打上该索引。给很大的
+`sessions` 表建索引是对 D1 的写操作，建议放在维护窗口。
+
+### D1 读复制（仪表盘查询）
+
+console 与 API Worker 的仪表盘 SELECT 走
+`env.DB.withSession('first-unconstrained')`。在 Cloudflare 控制台给 `pvuv-db`
+打开 **read replication**（D1 → 数据库 → Settings）之前，这仍打到主库；不要
+用 wrangler 或应用代码去开。打开之后这些读可以落到副本；ingest/consumer 的
+写，以及鉴权（`/api/me`、token 的 `last_used_at`）仍走主库绑定。
+
+然后部署提供仪表盘的 Worker：
+
+```bash
+npm run deploy:api
+npm run deploy:console
+```
+
 ## 7. 部署 Worker，然后设置密钥
 
 ```bash

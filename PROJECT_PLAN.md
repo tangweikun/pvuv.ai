@@ -599,6 +599,10 @@ GET /sites/:id/visitors?path=/pay*&verdict=…
 GET /sites/:id/visitors/:vid/profile
 ```
 
+Dashboard `overview` / `timeseries` / `breakdown` reads use a D1 session
+(`withSession('first-unconstrained')`) and a 45s cache keyed by site + query
+after auth; `realtime` is uncached. Enable D1 read replication separately.
+
 Not implemented yet (planned in earlier drafts): per-visitor session lists
 (`/visitors/:vid/sessions`), per-session event lists (`/sessions/:sid/events`)
 and an attribution endpoint with first / last / last-non-direct models.

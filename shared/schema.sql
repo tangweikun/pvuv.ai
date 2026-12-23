@@ -138,6 +138,8 @@ CREATE TABLE sessions (
 );
 CREATE INDEX idx_sess_site ON sessions(site_id, started_at);
 CREATE INDEX idx_sess_visitor ON sessions(site_id, visitor_id);
+-- Dashboard candidates: site_id + last_active_at >= period start (added by 0023)
+CREATE INDEX idx_sess_site_last_active ON sessions(site_id, last_active_at);
 -- Tab-scoped trackers used a persistent visitor ID as their visit ID.
 -- This index skips regular sessions when checking whether a report needs reconstruction.
 CREATE INDEX IF NOT EXISTS idx_sessions_tab_duration ON sessions(site_id,last_pageview_at)

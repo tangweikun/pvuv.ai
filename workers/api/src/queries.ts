@@ -2,11 +2,12 @@
  * Query layer shared by the api worker (token/owner auth) and the console
  * worker (same-origin session auth) — PROJECT_PLAN.md §10, M1 subset (§18.5).
  *
- * Freshness model (M1): the dashboard is REAL-TIME. Totals, breakdowns, quality
- * and the live-visitor count are computed directly from the raw monthly events
- * tables + the (consumer-maintained, live) sessions table, so opening or
- * refreshing the page always reflects the newest data — nothing waits for the
- * hourly rollup. The only place the pre-aggregated rollup_* tables are read is
+ * Freshness model (M1): the dashboard is near-real-time. Totals, breakdowns,
+ * quality and the live-visitor count are computed from the raw monthly events
+ * tables + the (consumer-maintained, live) sessions table — nothing waits for
+ * the hourly rollup. Overview / timeseries / breakdown responses are cached
+ * for 45s after auth (keyed by site + query, never by caller); realtime is
+ * uncached. The only place the pre-aggregated rollup_* tables are read is
  * the per-day TIMESERIES history (which needs each day bucketed in the site's
  * timezone — exactly what the rollup precomputes): past days come from the
  * rollup, and today is recomputed live and appended. So the rollup's job is to

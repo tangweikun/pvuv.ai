@@ -547,6 +547,10 @@ GET /sites/:id/visitors?path=/pay*&verdict=…
 GET /sites/:id/visitors/:vid/profile
 ```
 
+仪表盘的 `overview` / `timeseries` / `breakdown` 读请求走 D1 session
+（`withSession('first-unconstrained')`），并在鉴权之后按站点+查询缓存 45
+秒；`realtime` 不缓存。D1 读复制需在控制台单独打开。
+
 尚未实现（早期草案中规划过）：访客会话列表（`/visitors/:vid/sessions`）、会话事件列表（`/sessions/:sid/events`），以及支持首次/末次/末次非直接三种模型的归因接口。
 
 breakdown 及多数指标接口支持通过 `filters`（`{dim,value}` 的 JSON 数组）做多维度组合过滤。外部排名系统与 AI 分析复用同一套 API。鉴权：站长只查自己的 site；外部系统/AI 用服务端 token。

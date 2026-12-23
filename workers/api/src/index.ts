@@ -21,6 +21,8 @@
 
 import { parsePeriod, siteTimezone, overview, sitesSummary, realtime, timeseries, breakdown, quality, alerts, anomalies, funnel, funnelDropoff, traffic, onlineVisitors, visitorsList, visitorProfile, ranking, adguardImpact, edge, vitals, conversionTiming, ApiError, FILTERABLE, type Filter, type FunnelStep } from './queries';
 import { verifySession } from './auth';
+import { withReadSession } from './d1-session';
+import { cachedDashboardJson, dashboardQueryKey } from './dashboard-cache';
 import { bearerFrom, hashToken, looksLikeApiToken } from '../../../shared/tokens';
 import { hmacSign } from '../../../shared/ids';
 
@@ -99,26 +101,33 @@ async function route(request: Request, env: Env): Promise<Response> {
 
   await authorize(request, env, siteId);
 
-  // period is resolved in the site's own timezone (rollups are keyed on it)
-  const period = parsePeriod(url.searchParams.get('period'), await siteTimezone(env.DB, siteId));
+  // Aggregates: D1 read session (replicas once enabled) + 45s cache. Auth
+  // above uses env.DB so token last_used_at writes never go through a session.
+  const db = withReadSession(env.DB);
+  const period = parsePeriod(url.searchParams.get('period'), await siteTimezone(db, siteId));
   const q = url.searchParams;
+  const cacheKey = dashboardQueryKey(q);
   const filters = parseFilters(q.get('filters'));
 
-  if (resource === 'realtime') return json(await realtime(env.DB, siteId, Date.now()));
-  if (resource === 'overview') return json(await overview(env.DB, siteId, period, filters));
+  if (resource === 'realtime') return json(await realtime(db, siteId, Date.now()));
+  if (resource === 'overview') {
+    return json(await cachedDashboardJson('overview', siteId, cacheKey, () => overview(db, siteId, period, filters)));
+  }
   if (resource === 'timeseries') {
-    return json(await timeseries(env.DB, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day', filters));
+    return json(await cachedDashboardJson('timeseries', siteId, cacheKey,
+      () => timeseries(db, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day', filters)));
   }
   if (resource === 'breakdown') {
-    return json(await breakdown(env.DB, siteId, q.get('dim') ?? 'page', period, parseInt(q.get('limit') ?? '20', 10), q.get('key'), filters));
+    return json(await cachedDashboardJson('breakdown', siteId, cacheKey,
+      () => breakdown(db, siteId, q.get('dim') ?? 'page', period, parseInt(q.get('limit') ?? '20', 10), q.get('key'), filters)));
   }
-  if (resource === 'quality') return json(await quality(env.DB, siteId, period, filters));
-  if (resource === 'vitals') return json(await vitals(env.DB, siteId, period, filters));
-  if (resource === 'ctit') return json(await conversionTiming(env.DB, siteId, period));
-  if (resource === 'adguard') return json(await adguardImpact(env.DB, siteId, period));
-  if (resource === 'edge') return json(await edge(env.DB, siteId, period));
-  if (resource === 'alerts') return json(await alerts(env.DB, siteId, period, filters));
-  if (resource === 'anomalies') return json(await anomalies(env.DB, siteId));
+  if (resource === 'quality') return json(await quality(db, siteId, period, filters));
+  if (resource === 'vitals') return json(await vitals(db, siteId, period, filters));
+  if (resource === 'ctit') return json(await conversionTiming(db, siteId, period));
+  if (resource === 'adguard') return json(await adguardImpact(db, siteId, period));
+  if (resource === 'edge') return json(await edge(db, siteId, period));
+  if (resource === 'alerts') return json(await alerts(db, siteId, period, filters));
+  if (resource === 'anomalies') return json(await anomalies(db, siteId));
   // funnel: ad-hoc `steps`, or a saved funnel by `funnel_id` (so an agent can
   // ask about "the checkout funnel" without being told its steps)
   if (resource === 'funnels') {

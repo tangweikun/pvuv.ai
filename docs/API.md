@@ -108,6 +108,12 @@ Errors are `{"error":"…"}` with a matching status: `400` invalid parameter
 `401` bad/missing token, `403` token or session not valid for that site, `404`
 unknown route, site or funnel, `405` any method other than `GET`.
 
+`overview`, `timeseries` and `breakdown` are cached for about 45 seconds on the
+worker, keyed by site id and query string, only after the request has already
+been authorized. `realtime` is not cached. Auth failures are never stored, and
+the cache is not keyed by the caller — two readers of the same site see the
+same aggregates.
+
 `edge` depends on an optional Cloudflare API token the deployer configures in
 the console; without it the endpoint answers `{"available": false}` with zeroed
 totals rather than an error. It also covers **completed days only** — today's

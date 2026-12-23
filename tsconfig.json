@@ -12,5 +12,5 @@
     "forceConsistentCasingInFileNames": true
   },
   "include": ["workers/**/*.ts", "shared/**/*.ts"],
-  "exclude": ["node_modules", "sdk"]
+  "exclude": ["node_modules", "sdk", "**/*.test.ts"]
 }
