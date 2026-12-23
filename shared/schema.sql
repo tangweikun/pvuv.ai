@@ -280,6 +280,10 @@ CREATE TABLE dash_uv_hour (
   site_id TEXT NOT NULL, hour_ts INTEGER NOT NULL, visitor_id TEXT NOT NULL,
   PRIMARY KEY (site_id, hour_ts, visitor_id)
 );
+CREATE TABLE dash_uv_all_hour (
+  site_id TEXT NOT NULL, hour_ts INTEGER NOT NULL, visitor_id TEXT NOT NULL,
+  PRIMARY KEY (site_id, hour_ts, visitor_id)
+);
 CREATE TABLE dash_visit (
   site_id TEXT NOT NULL, session_id TEXT NOT NULL, visit_no INTEGER NOT NULL DEFAULT 0,
   first INTEGER NOT NULL, last INTEGER NOT NULL, pv INTEGER NOT NULL DEFAULT 0,
@@ -319,6 +323,10 @@ CREATE TABLE dash_stage_event (
 );
 CREATE INDEX idx_dash_stage_site_hour ON dash_stage_event(site_id, hour_ts);
 CREATE TABLE dash_uv_day (
+  site_id TEXT NOT NULL, day_ts INTEGER NOT NULL, visitor_id TEXT NOT NULL,
+  PRIMARY KEY (site_id, day_ts, visitor_id)
+);
+CREATE TABLE dash_uv_all_day (
   site_id TEXT NOT NULL, day_ts INTEGER NOT NULL, visitor_id TEXT NOT NULL,
   PRIMARY KEY (site_id, day_ts, visitor_id)
 );

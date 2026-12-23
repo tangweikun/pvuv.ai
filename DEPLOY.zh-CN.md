@@ -186,9 +186,10 @@ cron 会回填当天（最多 24 个本地小时，每小时单独一笔 D1 事�
 已结束的小时在 `:00`–`:05` 之间仍可提供汇总；超过 40 天的汇总行会删掉，
 visitor-hour 粒度保留 25 小时。数字可能等到下一次 `:05` cron 才更新
 （最多约 65 分钟）。未筛选的 quality 和 alerts 读 `dash_site_*`、
-`dash_flag_hour` 和 `dash_visit`（与卡片相同的小时级滞后）。7d/30d quality
-在对应小时补齐后不再扫原始 pageview。24h cube 在 `:00`–`:05` 仍可读。不要
-为此打开 D1 付费附加功能。
+`dash_flag_hour` 和 `dash_uv_all_*`（含 bot/crawler 的 UV）。alerts 的 bounce
+与 source concentration 仍用 `sessions.started_at`，与 4689980 一致。7d/30d
+quality 在对应小时补齐后不再扫原始 pageview。24h cube 在 `:00`–`:05` 仍可读。
+不要为此打开 D1 付费附加功能。
 
 ### D1 读复制（仪表盘查询）
 

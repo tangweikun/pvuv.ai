@@ -76,15 +76,16 @@ breaking changes, always with a D1 migration and upgrade notes in
   drop out. Yesterday cubes keep rebuilding for 3h after midnight. Rolling
   `24h` uses an hour-aligned cube when the hot window is already filled;
   otherwise complete hours read `dash_site_hour` and only the leading
-  fragment scans visitor grains. Cube visit joins materialize COALESCE keys
-  so referrer/source/channel/country/device are not nested `SCAN v` / `SCAN b`.
-  Today's `dash_uv_day` is `INSERT OR IGNORE` from rewritten hours plus a
+  fragment scans visitor grains. Cube visit joins `CAST(COALESCE(...) AS TEXT)`
+  so referrer/source/channel/country/device get `SEARCH vis/bnc USING
+  AUTOMATIC COVERING INDEX` (NONE affinity otherwise nested-scans). Today's
+  `dash_uv_day` is `INSERT OR IGNORE` from rewritten hours plus a
   stale-visitor delete, not a full-day rewrite. 24h/7d cubes rebuild once
   their hours are covered (only 30d skips while many history gaps remain).
   24h cubes stay readable at `:00`–`:05` via the previous hour. Unfiltered
-  quality and alerts read `dash_site_*` / `dash_flag_hour` / `dash_visit`
-  instead of raw events (7d/30d quality no longer has a live-only path).
-  `pruneDash` deletes exact staging kinds, not `kind LIKE '%*'`.
+  quality and alerts read `dash_site_*` / `dash_flag_hour` / `dash_uv_all_*`
+  and `sessions.started_at` (including bots, matching 4689980) instead of
+  raw events. `pruneDash` deletes exact staging kinds, not `kind LIKE '%*'`.
 - Dashboard loads fetch overview first, then the chart and primary cards,
   then country/browser/goals, then quality and alerts (`insightsReady`
   waits for that third wave, not only for page).

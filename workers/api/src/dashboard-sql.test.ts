@@ -9,11 +9,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { reportBreakdown, reportBuckets, reportInput, reportMetrics } from './plausible-report.ts';
 import { alerts, parsePeriod, quality, type Filter, type Period } from './queries.ts';
 import {
-  bucketIsSingleHour, bucketLeadingPartials, CUBE_STAGING, CUBE_VISIT_REFERRER_SQL,
+  bucketIsSingleHour, bucketLeadingPartials, CUBE_STAGING, CUBE_VISIT_DIMS, cubeVisitJoinSql,
   DASH_DIM_HOUR_DELETE_SQL, DASH_DIM_UV_DELETE_SQL,
   DASH_DIM_UV_LOOKUP_SQL, DASH_SESS_MIN_SQL, DASH_SITE_HOUR_RANGE_SQL, DASH_UV_DAY_FROM_HOUR_SQL,
   DASH_VISIT_SPAN_SQL, HOUR_MS, localHourStart, metricsFromSummary, pickRebuildHours,
-  refreshSiteDashSummary, summaryCoverageOk,
+  refreshSiteDashSummary, summaryCoverageOk, visitKeyExpr,
 } from './dash-summary.ts';
 
 async function refreshUntilCovered(d1: D1Database, now = NOW) {
@@ -87,7 +87,7 @@ function seed(): DatabaseSync {
       is_bounce INTEGER, source TEXT, medium TEXT, campaign TEXT, referrer TEXT,
       country TEXT, device_type TEXT, channel TEXT, verdict TEXT DEFAULT 'clean',
       started_at INTEGER NOT NULL, last_active_at INTEGER NOT NULL, last_pageview_at INTEGER,
-      PRIMARY KEY (site_id, session_id)
+      duration_ms INTEGER, PRIMARY KEY (site_id, session_id)
     );
     CREATE INDEX idx_sess_site ON sessions(site_id, started_at);
     CREATE INDEX idx_sess_site_last_active ON sessions(site_id, last_active_at);
@@ -181,6 +181,7 @@ type LegacyReport = {
 
 let legacy: LegacyReport;
 let deployed: LegacyReport;
+let deployedQueries: { quality: typeof quality; alerts: typeof alerts };
 const legacyDirs: string[] = [];
 
 async function loadReport(sha: string, withOpt: boolean): Promise<LegacyReport> {
@@ -202,9 +203,24 @@ async function loadReport(sha: string, withOpt: boolean): Promise<LegacyReport> 
   return await import(pathToFileURL(join(dir, 'plausible-report.ts')).href) as LegacyReport;
 }
 
+async function loadQueries(sha: string): Promise<{ quality: typeof quality; alerts: typeof alerts }> {
+  const dir = mkdtempSync(join(tmpdir(), `pvuv-q-${sha.slice(0, 7)}-`));
+  legacyDirs.push(dir);
+  const src = execFileSync('git', ['show', `${sha}:workers/api/src/queries.ts`], { encoding: 'utf8' });
+  const rewritten = src
+    .replace("from './plausible-report'", "from '/workspace/workers/api/src/plausible-report.ts'")
+    .replace("from '../../../shared/flags'", "from '/workspace/shared/flags.ts'")
+    .replace("from '../../../shared/tz'", "from '/workspace/shared/tz.ts'")
+    .replace("from '../../../shared/events'", "from '/workspace/shared/events.ts'")
+    .replace("from '../../../shared/config.gen'", "from '/workspace/shared/config.gen.ts'");
+  writeFileSync(join(dir, 'queries.ts'), rewritten);
+  return await import(pathToFileURL(join(dir, 'queries.ts')).href) as { quality: typeof quality; alerts: typeof alerts };
+}
+
 before(async () => {
   legacy = await loadReport('5e099df', false);
   deployed = await loadReport('4689980c6c7e1ea652c1c9f335283ae3cca5492e', true);
+  deployedQueries = await loadQueries('4689980c6c7e1ea652c1c9f335283ae3cca5492e');
 });
 
 after(() => {
@@ -576,13 +592,20 @@ describe('generated report SQL on node:sqlite', () => {
     assert.doesNotMatch(src, /DELETE FROM dash_uv_day WHERE site_id=\? AND day_ts=\?(?! AND)/);
     assert.match(src, /INSERT OR IGNORE INTO dash_uv_day/);
     assert.match(src, /duration_sum\*1\.0/);
-    const cubeVis = await d1.prepare(`EXPLAIN QUERY PLAN ${CUBE_VISIT_REFERRER_SQL}`)
-      .bind(SITE, T0, NOW + 86_400_000, NOW + 1, SITE, T0, NOW, SITE, 'referrer', T0, NOW)
-      .all<{ detail: string }>();
-    const cubeVisDetails = cubeVis.results.map((r) => r.detail).join('\n');
-    assert.match(cubeVisDetails, /MATERIALIZE vis|CO-ROUTINE vis|SCAN vis/);
-    assert.doesNotMatch(cubeVisDetails, /SCAN v\b/);
-    assert.doesNotMatch(cubeVisDetails, /SCAN b\b/);
+    assert.match(src, /CAST\(\$\{keySql\} AS TEXT\)/);
+    assert.match(visitKeyExpr("COALESCE(source,'(direct)')"), /CAST\(COALESCE\(source,'\(direct\)'\) AS TEXT\)/);
+    const cubePlans: Record<string, string> = {};
+    for (const dim of CUBE_VISIT_DIMS) {
+      const plan = await d1.prepare(`EXPLAIN QUERY PLAN ${cubeVisitJoinSql(dim.keySql)}`)
+        .bind(SITE, T0, NOW + 86_400_000, NOW + 1, SITE, T0, NOW, SITE, dim.dim, T0, NOW)
+        .all<{ detail: string }>();
+      const details = plan.results.map((r) => r.detail).join('\n');
+      cubePlans[dim.dim] = details;
+      assert.doesNotMatch(details, /SCAN vis/, dim.dim);
+      assert.doesNotMatch(details, /SCAN bnc/, dim.dim);
+      assert.match(details, /SEARCH vis USING AUTOMATIC COVERING INDEX \(key=\?\)/, dim.dim);
+      assert.match(details, /SEARCH bnc USING AUTOMATIC COVERING INDEX \(key=\?\)/, dim.dim);
+    }
     const pruneKind = await d1.prepare(
       'EXPLAIN QUERY PLAN DELETE FROM dash_period_dim WHERE site_id=? AND kind=?',
     ).bind(SITE, CUBE_STAGING('today')).all<{ detail: string }>();
@@ -660,6 +683,10 @@ describe('generated report SQL on node:sqlite', () => {
       assert.equal(sumQ.flags[flag] ?? 0, liveQ.flags[flag] ?? 0, flag);
     }
     assert.equal((sumQ.daily[0] as { clean_count: number } | undefined)?.clean_count, liveQ.totals.clean);
+    assert.equal(
+      (sumQ.daily[0] as { pv: number }).pv,
+      sumQ.totals.clean + sumQ.totals.suspect + sumQ.totals.bot + sumQ.totals.crawler,
+    );
     assert.equal(sumA.pv, liveA.pv);
     assert.equal(sumA.stats.invalid, liveA.stats.invalid);
     assert.equal(sumA.muted, liveA.muted);
@@ -684,7 +711,65 @@ describe('generated report SQL on node:sqlite', () => {
     ).get(SITE, '24h') as { start_ts: number };
     assert.equal(cube.start_ts, Date.UTC(2026, 11, 22, 16, 0, 0));
   });
+
+  it('matches 4689980 alerts on 95% bot/crawler traffic', async () => {
+    const sqlite = seedBotAlerts('ppv');
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    const d1 = sqliteD1(sqlite);
+    const want = await deployedQueries.alerts(d1, SITE, dayPeriod);
+    await refreshUntilCovered(d1);
+    const got = await alerts(d1, SITE, dayPeriod);
+    assert.deepEqual(got.alerts.map((a) => a.id).sort(), want.alerts.map((a) => a.id).sort());
+    assert.equal(got.alerts.some((a) => a.id === 'pages_per_visitor'), false);
+    assert.equal(want.alerts.some((a) => a.id === 'pages_per_visitor'), false);
+    const qWant = await deployedQueries.quality(d1, SITE, dayPeriod);
+    const qGot = await quality(d1, SITE, dayPeriod);
+    assert.equal((qGot.daily[0] as { pv: number }).pv, (qWant.daily[0] as { pv: number }).pv);
+    assert.equal(
+      (qGot.daily[0] as { pv: number }).pv,
+      qGot.totals.clean + qGot.totals.suspect + qGot.totals.bot + qGot.totals.crawler,
+    );
+  });
+
+  it('matches 4689980 source_concentration on bot referral spam', async () => {
+    const sqlite = seedBotAlerts('spam');
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    const d1 = sqliteD1(sqlite);
+    const want = await deployedQueries.alerts(d1, SITE, dayPeriod);
+    await refreshUntilCovered(d1);
+    const got = await alerts(d1, SITE, dayPeriod);
+    assert.ok(want.alerts.some((a) => a.id === 'source_concentration'));
+    assert.deepEqual(got.alerts.map((a) => a.id).sort(), want.alerts.map((a) => a.id).sort());
+  });
 });
+
+function seedBotAlerts(kind: 'ppv' | 'spam'): DatabaseSync {
+  const db = seed();
+  const sess = db.prepare(`
+    INSERT INTO sessions (
+      session_id, site_id, visitor_id, entry_page, exit_page, pageviews, is_bounce,
+      source, channel, started_at, last_active_at, last_pageview_at, verdict
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const ev = db.prepare(`
+    INSERT INTO events_202612 (
+      site_id, visitor_id, session_id, ts, event, path, hostname, duration_ms, verdict
+    ) VALUES (?, ?, ?, ?, 'pageview', '/', 'ex.com', NULL, ?)
+  `);
+  for (let i = 0; i < 5; i++) {
+    const ts = T0 + (4 + i) * 3600_000;
+    sess.run(`s-clean-${i}`, SITE, `v-clean-${i}`, '/', '/', 1, 1, 'google', 'organic', ts, ts, ts, 'clean');
+    ev.run(SITE, `v-clean-${i}`, `s-clean-${i}`, ts, 'clean');
+  }
+  for (let i = 0; i < 95; i++) {
+    const ts = T0 + (5 + (i % 10)) * 3600_000 + i * 1000;
+    const source = kind === 'spam' ? 'spam-ref' : `bot-${i}`;
+    const verdict = i % 7 === 0 ? 'crawler' : 'bot';
+    sess.run(`s-bot-${i}`, SITE, `v-bot-${i}`, '/', '/', 1, 1, source, 'referral', ts, ts, ts, verdict);
+    ev.run(SITE, `v-bot-${i}`, `s-bot-${i}`, ts, verdict);
+  }
+  return db;
+}
 
 function kpis(rows: { visits?: number; visitors?: number; pageviews?: number; events?: number;
   bounce_rate?: number | null; visit_duration_ms?: number | null; avg_duration_ms?: number | null;

@@ -50,6 +50,15 @@ CREATE TABLE IF NOT EXISTS dash_uv_hour (
   PRIMARY KEY (site_id, hour_ts, visitor_id)
 );
 
+-- All-verdict pageview visitors (including bot/crawler) so alerts' pages/visitor
+-- matches 4689980. dash_uv_hour stays eligible-only for overview UV.
+CREATE TABLE IF NOT EXISTS dash_uv_all_hour (
+  site_id     TEXT NOT NULL,
+  hour_ts     INTEGER NOT NULL,
+  visitor_id  TEXT NOT NULL,
+  PRIMARY KEY (site_id, hour_ts, visitor_id)
+);
+
 CREATE TABLE IF NOT EXISTS dash_visit (
   site_id          TEXT NOT NULL,
   session_id       TEXT NOT NULL,
@@ -161,6 +170,12 @@ CREATE INDEX IF NOT EXISTS idx_dash_stage_site_hour ON dash_stage_event(site_id,
 -- COUNT(DISTINCT) over days, not every visitor-hour. Cron writes dash_period /
 -- dash_period_dim from these; dashboard cards do not scan the visitor grains.
 CREATE TABLE IF NOT EXISTS dash_uv_day (
+  site_id     TEXT NOT NULL,
+  day_ts      INTEGER NOT NULL,
+  visitor_id  TEXT NOT NULL,
+  PRIMARY KEY (site_id, day_ts, visitor_id)
+);
+CREATE TABLE IF NOT EXISTS dash_uv_all_day (
   site_id     TEXT NOT NULL,
   day_ts      INTEGER NOT NULL,
   visitor_id  TEXT NOT NULL,

@@ -184,6 +184,8 @@ export const DASH_SESS_CANDIDATES_SQL =
   'SELECT * FROM sessions INDEXED BY idx_sess_site_last_active WHERE site_id=? AND last_active_at>=? AND last_active_at<? AND started_at<?';
 export const DASH_UV_DAY_FROM_HOUR_SQL =
   'INSERT OR IGNORE INTO dash_uv_day (site_id, day_ts, visitor_id) SELECT site_id, ?, visitor_id FROM dash_uv_hour WHERE site_id=? AND hour_ts=?';
+export const DASH_UV_ALL_DAY_FROM_HOUR_SQL =
+  'INSERT OR IGNORE INTO dash_uv_all_day (site_id, day_ts, visitor_id) SELECT site_id, ?, visitor_id FROM dash_uv_all_hour WHERE site_id=? AND hour_ts=?';
 export const DASH_DIM_UV_DAY_FROM_HOUR_SQL =
   'INSERT OR IGNORE INTO dash_dim_uv_day (site_id, dim, day_ts, key, visitor_id) SELECT site_id, dim, ?, key, visitor_id FROM dash_dim_uv INDEXED BY idx_dash_dim_uv_site_hour WHERE site_id=? AND hour_ts=?';
 export const CUBE_KINDS = ['today', 'yesterday', '7d', '30d', '24h'] as const;
@@ -440,6 +442,7 @@ async function refreshWindow(
 
   stmts.push(db.prepare('DELETE FROM dash_site_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<=?').bind(siteId, hourLo, hourHi));
   stmts.push(db.prepare('DELETE FROM dash_uv_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<=?').bind(siteId, hourLo, hourHi));
+  stmts.push(db.prepare('DELETE FROM dash_uv_all_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<=?').bind(siteId, hourLo, hourHi));
   stmts.push(db.prepare('DELETE FROM dash_engage_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<=?').bind(siteId, hourLo, hourHi));
   stmts.push(db.prepare(DASH_DIM_HOUR_DELETE_SQL).bind(siteId, hourLo, hourHi));
   stmts.push(db.prepare(DASH_DIM_UV_DELETE_SQL).bind(siteId, hourLo, hourHi));
@@ -480,9 +483,9 @@ async function refreshWindow(
     SELECT e.site_id, e.hour_ts, f.key,
       COALESCE(SUM(e.event='pageview' AND (e.bot_flags & CAST(f.value AS INTEGER)) != 0), 0)
     FROM dash_stage_event e CROSS JOIN json_each(?) f
-    WHERE e.site_id=?
+    WHERE e.site_id=? AND e.event='pageview' AND e.bot_flags != 0
     GROUP BY e.site_id, e.hour_ts, f.key
-    HAVING SUM(e.event='pageview' AND (e.bot_flags & CAST(f.value AS INTEGER)) != 0) > 0
+    HAVING SUM((e.bot_flags & CAST(f.value AS INTEGER)) != 0) > 0
   `).bind(JSON.stringify(Object.fromEntries(ALL_FLAGS.map((n) => [n, FLAG[n]]))), siteId));
 
   stmts.push(db.prepare(`
@@ -490,6 +493,13 @@ async function refreshWindow(
     SELECT DISTINCT e.site_id, e.hour_ts, e.visitor_id
     FROM dash_stage_event e
     WHERE e.site_id=? AND ${ELIGIBLE} AND e.visitor_id IS NOT NULL AND e.visitor_id<>''
+  `).bind(siteId));
+
+  stmts.push(db.prepare(`
+    INSERT OR IGNORE INTO dash_uv_all_hour (site_id, hour_ts, visitor_id)
+    SELECT DISTINCT e.site_id, e.hour_ts, e.visitor_id
+    FROM dash_stage_event e
+    WHERE e.site_id=? AND e.event='pageview' AND e.visitor_id IS NOT NULL AND e.visitor_id<>''
   `).bind(siteId));
 
   if (eventTables.length) {
@@ -574,6 +584,7 @@ async function refreshWindow(
     const dayTs = localDayStartTs(h.hour_ts, tz);
     if (dayTs < uvCutoff) {
       stmts.push(db.prepare(DASH_UV_DAY_FROM_HOUR_SQL).bind(dayTs, siteId, h.hour_ts));
+      stmts.push(db.prepare(DASH_UV_ALL_DAY_FROM_HOUR_SQL).bind(dayTs, siteId, h.hour_ts));
       stmts.push(db.prepare(DASH_DIM_UV_DAY_FROM_HOUR_SQL).bind(dayTs, siteId, h.hour_ts));
     }
   }
@@ -601,25 +612,25 @@ async function rebuildRecentDayUv(
     const merge: D1PreparedStatement[] = [];
     for (const hourTs of hours) {
       merge.push(db.prepare(DASH_UV_DAY_FROM_HOUR_SQL).bind(dayTs, siteId, hourTs));
+      merge.push(db.prepare(DASH_UV_ALL_DAY_FROM_HOUR_SQL).bind(dayTs, siteId, hourTs));
       merge.push(db.prepare(DASH_DIM_UV_DAY_FROM_HOUR_SQL).bind(dayTs, siteId, hourTs));
     }
     if (merge.length) await runBatch(db, merge);
-    const stale = await db.prepare(`
+    const staleDim = await db.prepare(`
       SELECT visitor_id FROM dash_uv_day WHERE site_id=? AND day_ts=?
         AND visitor_id NOT IN (
           SELECT visitor_id FROM dash_uv_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<?
         )
     `).bind(siteId, dayTs, siteId, span.startTs, hi).all<{ visitor_id: string }>();
-    if (!stale.results.length) continue;
-    const ids = stale.results.map((r) => r.visitor_id);
+    await deleteStaleUvDay(db, 'dash_uv_day', 'dash_uv_hour', siteId, dayTs, span.startTs, hi);
+    await deleteStaleUvDay(db, 'dash_uv_all_day', 'dash_uv_all_hour', siteId, dayTs, span.startTs, hi);
+    if (!staleDim.results.length) continue;
+    const ids = staleDim.results.map((r) => r.visitor_id);
     const CHUNK = 40;
     const del: D1PreparedStatement[] = [];
     for (let i = 0; i < ids.length; i += CHUNK) {
       const part = ids.slice(i, i + CHUNK);
       const ph = part.map(() => '?').join(',');
-      del.push(db.prepare(
-        `DELETE FROM dash_uv_day WHERE site_id=? AND day_ts=? AND visitor_id IN (${ph})`,
-      ).bind(siteId, dayTs, ...part));
       del.push(db.prepare(
         `DELETE FROM dash_dim_uv_day INDEXED BY idx_dash_dim_uv_day_vis
          WHERE site_id=? AND day_ts=? AND visitor_id IN (${ph})`,
@@ -627,6 +638,29 @@ async function rebuildRecentDayUv(
     }
     await runBatch(db, del);
   }
+}
+
+async function deleteStaleUvDay(
+  db: D1Database, dayTable: string, hourTable: string,
+  siteId: string, dayTs: number, hourLo: number, hourHi: number,
+): Promise<void> {
+  const stale = await db.prepare(`
+    SELECT visitor_id FROM ${dayTable} WHERE site_id=? AND day_ts=?
+      AND visitor_id NOT IN (
+        SELECT visitor_id FROM ${hourTable} WHERE site_id=? AND hour_ts>=? AND hour_ts<?
+      )
+  `).bind(siteId, dayTs, siteId, hourLo, hourHi).all<{ visitor_id: string }>();
+  if (!stale.results.length) return;
+  const CHUNK = 40;
+  const del: D1PreparedStatement[] = [];
+  for (let i = 0; i < stale.results.length; i += CHUNK) {
+    const part = stale.results.slice(i, i + CHUNK).map((r) => r.visitor_id);
+    const ph = part.map(() => '?').join(',');
+    del.push(db.prepare(
+      `DELETE FROM ${dayTable} WHERE site_id=? AND day_ts=? AND visitor_id IN (${ph})`,
+    ).bind(siteId, dayTs, ...part));
+  }
+  await runBatch(db, del);
 }
 
 async function upsertSiteDays(
@@ -703,6 +737,7 @@ async function pruneDash(db: D1Database, siteId: string, now: number): Promise<v
   await runBatch(db, [
     db.prepare('DELETE FROM dash_site_hour WHERE site_id=? AND hour_ts<?').bind(siteId, cutoff),
     db.prepare('DELETE FROM dash_uv_hour WHERE site_id=? AND hour_ts<?').bind(siteId, uvCutoff),
+    db.prepare('DELETE FROM dash_uv_all_hour WHERE site_id=? AND hour_ts<?').bind(siteId, uvCutoff),
     db.prepare(
       'DELETE FROM dash_dim_hour INDEXED BY idx_dash_dim_hour_site_hour WHERE site_id=? AND hour_ts<?',
     ).bind(siteId, cutoff),
@@ -713,6 +748,7 @@ async function pruneDash(db: D1Database, siteId: string, now: number): Promise<v
     db.prepare('DELETE FROM dash_flag_hour WHERE site_id=? AND hour_ts<?').bind(siteId, cutoff),
     db.prepare('DELETE FROM dash_visit WHERE site_id=? AND last<?').bind(siteId, cutoff),
     db.prepare('DELETE FROM dash_uv_day WHERE site_id=? AND day_ts<?').bind(siteId, cutoff),
+    db.prepare('DELETE FROM dash_uv_all_day WHERE site_id=? AND day_ts<?').bind(siteId, cutoff),
     db.prepare(
       'DELETE FROM dash_dim_uv_day INDEXED BY idx_dash_dim_uv_day_site_day WHERE site_id=? AND day_ts<?',
     ).bind(siteId, cutoff),
@@ -758,7 +794,7 @@ function cubeWindowMatches(kind: string, cubeStart: number, period: Period): boo
   return cubeStart === period.startTs;
 }
 
-const VISIT_DIM_SQL: { dim: string; keySql: string }[] = [
+export const CUBE_VISIT_DIMS: { dim: string; keySql: string }[] = [
   { dim: 'page', keySql: 'entry' },
   { dim: 'entry_page', keySql: 'entry' },
   { dim: 'exit_page', keySql: 'exit' },
@@ -770,6 +806,39 @@ const VISIT_DIM_SQL: { dim: string; keySql: string }[] = [
   { dim: 'country', keySql: "COALESCE(country,'(unknown)')" },
   { dim: 'device', keySql: "COALESCE(device,'(unknown)')" },
 ];
+
+/** TEXT affinity so SQLite autoindexes MATERIALIZED vis(key)/bnc(key) against
+ *  dash_dim_hour.key (TEXT). Bare COALESCE(...) is NONE affinity and nested-scans. */
+export function visitKeyExpr(keySql: string): string {
+  return `CAST(${keySql} AS TEXT)`;
+}
+
+export function cubeVisitJoinSql(keySql: string): string {
+  const k = visitKeyExpr(keySql);
+  return `
+WITH vis AS MATERIALIZED (
+  SELECT key, COUNT(*) AS visits, COUNT(DISTINCT visitor_id) AS visit_uv
+  FROM (
+    SELECT ${k} AS key, visitor_id
+    FROM dash_visit WHERE site_id=? AND last>=? AND last<? AND first<?
+      AND ${k} IS NOT NULL AND ${k}<>''
+  ) GROUP BY key
+), bnc AS MATERIALIZED (
+  SELECT key, COUNT(*) AS bounce_n, SUM(metric_bounce) AS bounce_sum,
+    COUNT(metric_duration) AS duration_n, SUM(metric_duration) AS duration_sum
+  FROM (
+    SELECT ${k} AS key, metric_bounce, metric_duration
+    FROM dash_visit WHERE site_id=? AND metric_start>=? AND metric_start<?
+      AND ${k} IS NOT NULL AND ${k}<>''
+  ) GROUP BY key
+)
+SELECT a.key, vis.visits, bnc.bounce_n
+FROM (
+  SELECT key FROM dash_dim_hour WHERE site_id=? AND dim=? AND hour_ts>=? AND hour_ts<? GROUP BY key
+) a
+LEFT JOIN vis USING(key)
+LEFT JOIN bnc USING(key)`;
+}
 
 function cubeGapHours(rebuiltHours: number[], now: number, tz: string): number[] {
   const current = localHourStart(now, tz);
@@ -822,22 +891,23 @@ async function rebuildCubes(
       db.prepare('DELETE FROM dash_period_dim WHERE site_id=? AND kind=?').bind(siteId, staging),
     ]);
     const dimStmts = ALL_DIMS.map((spec) => {
-      const visit = VISIT_DIM_SQL.find((d) => d.dim === spec.dim);
+      const visit = CUBE_VISIT_DIMS.find((d) => d.dim === spec.dim);
       const pageEng = spec.dim === 'page';
+      const k = visit ? visitKeyExpr(visit.keySql) : '';
       const visCte = visit ? `WITH vis AS MATERIALIZED (
           SELECT key, COUNT(*) AS visits, COUNT(DISTINCT visitor_id) AS visit_uv
           FROM (
-            SELECT ${visit.keySql} AS key, visitor_id
+            SELECT ${k} AS key, visitor_id
             FROM dash_visit WHERE site_id=? AND last>=? AND last<? AND first<?
-              AND ${visit.keySql} IS NOT NULL AND ${visit.keySql}<>''
+              AND ${k} IS NOT NULL AND ${k}<>''
           ) GROUP BY key
         ), bnc AS MATERIALIZED (
           SELECT key, COUNT(*) AS bounce_n, SUM(metric_bounce) AS bounce_sum,
             COUNT(metric_duration) AS duration_n, SUM(metric_duration) AS duration_sum
           FROM (
-            SELECT ${visit.keySql} AS key, metric_bounce, metric_duration
+            SELECT ${k} AS key, metric_bounce, metric_duration
             FROM dash_visit WHERE site_id=? AND metric_start>=? AND metric_start<?
-              AND ${visit.keySql} IS NOT NULL AND ${visit.keySql}<>''
+              AND ${k} IS NOT NULL AND ${k}<>''
           ) GROUP BY key
         ) ` : '';
       return db.prepare(`
@@ -1552,33 +1622,6 @@ export async function breakdownFromSummary(
 export const DASH_DIM_UV_LOOKUP_SQL =
   "SELECT key, COUNT(DISTINCT visitor_id) AS uv FROM dash_dim_uv WHERE site_id=? AND dim=? AND hour_ts>=? AND hour_ts<=? GROUP BY key";
 
-/** Cube visit join: COALESCE keys are real columns on MATERIALIZED vis so SQLite
- *  can automatic-index JOIN USING(key) instead of nested SCAN vis / SCAN bnc. */
-export const CUBE_VISIT_REFERRER_SQL = `
-WITH vis AS MATERIALIZED (
-  SELECT key, COUNT(*) AS visits, COUNT(DISTINCT visitor_id) AS visit_uv
-  FROM (
-    SELECT COALESCE(NULLIF(referrer,''),'(none)') AS key, visitor_id
-    FROM dash_visit WHERE site_id=? AND last>=? AND last<? AND first<?
-      AND COALESCE(NULLIF(referrer,''),'(none)') IS NOT NULL
-      AND COALESCE(NULLIF(referrer,''),'(none)')<>''
-  ) GROUP BY key
-), bnc AS MATERIALIZED (
-  SELECT key, COUNT(*) AS bounce_n, SUM(metric_bounce) AS bounce_sum
-  FROM (
-    SELECT COALESCE(NULLIF(referrer,''),'(none)') AS key, metric_bounce
-    FROM dash_visit WHERE site_id=? AND metric_start>=? AND metric_start<?
-      AND COALESCE(NULLIF(referrer,''),'(none)') IS NOT NULL
-      AND COALESCE(NULLIF(referrer,''),'(none)')<>''
-  ) GROUP BY key
-)
-SELECT a.key, vis.visits, bnc.bounce_n
-FROM (
-  SELECT key FROM dash_dim_hour WHERE site_id=? AND dim=? AND hour_ts>=? AND hour_ts<? GROUP BY key
-) a
-LEFT JOIN vis USING(key)
-LEFT JOIN bnc USING(key)`;
-
 export type QualitySummary = {
   totals: { clean: number; suspect: number; bot: number; crawler: number };
   daily: Array<Record<string, unknown>>;
@@ -1599,7 +1642,7 @@ export async function qualityFromSummary(
     FROM ${grain} WHERE site_id=? AND ${col}>=? AND ${col}<?
   `).bind(siteId, period.startTs, stop).first<QualitySummary['totals']>();
   const dailyRows = await db.prepare(`
-    SELECT ${col} AS ts, COALESCE(SUM(pageviews),0) AS pv, COALESCE(SUM(bot),0) AS bot_count,
+    SELECT ${col} AS ts, COALESCE(SUM(clean+suspect+bot+crawler),0) AS pv, COALESCE(SUM(bot),0) AS bot_count,
            COALESCE(SUM(suspect),0) AS suspect_count, COALESCE(SUM(crawler),0) AS crawler_count,
            COALESCE(SUM(clean),0) AS clean_count
     FROM ${grain} WHERE site_id=? AND ${col}>=? AND ${col}<?
@@ -1645,58 +1688,47 @@ export type AlertSummaryStats = {
   top_source: { key: string; n: number } | null;
 };
 
+export const ALERT_SESS_SQL =
+  'SELECT COUNT(*) AS sessions, ROUND(AVG(CASE WHEN pageviews <= 1 THEN 1.0 ELSE 0.0 END), 4) AS bounce_rate_single FROM sessions INDEXED BY idx_sess_site WHERE site_id=? AND started_at>=? AND started_at<?';
+export const ALERT_TOP_SOURCE_SQL =
+  'SELECT source AS key, COUNT(*) AS n FROM sessions INDEXED BY idx_sess_site WHERE site_id=? AND started_at>=? AND started_at<? AND source IS NOT NULL GROUP BY source ORDER BY n DESC LIMIT 1';
+
 export async function alertStatsFromSummary(
   db: D1Database, siteId: string, period: Period,
 ): Promise<AlertSummaryStats | null> {
   if (!await summaryCoverageOk(db, siteId, period)) return null;
   const stop = Math.min(period.endTs, period.now + 1);
-  const visHi = visitLastHi(stop);
   const cal = !period.subDay;
   const grain = cal ? 'dash_site_day' : 'dash_site_hour';
   const col = cal ? 'day_ts' : 'hour_ts';
   const agg = await db.prepare(`
-    SELECT COALESCE(SUM(clean+suspect+bot+crawler),0) AS pv, COALESCE(SUM(visitors),0) AS uv,
-           COALESCE(SUM(visits),0) AS sessions, COALESCE(SUM(suspect),0) AS suspect_count,
-           COALESCE(SUM(bot),0) AS bot_count, COALESCE(SUM(dc),0) AS dc, COALESCE(SUM(zero),0) AS zero,
-           COALESCE(SUM(fake),0) AS fake, COALESCE(SUM(search_ref),0) AS search_ref,
-           COALESCE(SUM(single_page),0) AS single_page, COALESCE(SUM(visits),0) AS visits
+    SELECT COALESCE(SUM(clean+suspect+bot+crawler),0) AS pv,
+           COALESCE(SUM(suspect),0) AS suspect_count, COALESCE(SUM(bot),0) AS bot_count,
+           COALESCE(SUM(dc),0) AS dc, COALESCE(SUM(zero),0) AS zero,
+           COALESCE(SUM(fake),0) AS fake, COALESCE(SUM(search_ref),0) AS search_ref
     FROM ${grain} WHERE site_id=? AND ${col}>=? AND ${col}<?
   `).bind(siteId, period.startTs, stop).first<{
-    pv: number; uv: number; sessions: number; suspect_count: number; bot_count: number;
-    dc: number; zero: number; fake: number; search_ref: number; single_page: number; visits: number;
+    pv: number; suspect_count: number; bot_count: number;
+    dc: number; zero: number; fake: number; search_ref: number;
   }>();
-  const kind = period.preset && (CUBE_KINDS as readonly string[]).includes(period.preset)
-    ? period.preset : null;
-  const cube = kind
+  // Same visitor universe as 4689980 eventsSiteAgg: every pageview visitor,
+  // including bot/crawler. Calendar COUNT(*) of dash_uv_all_day is exact for
+  // one day and a sum of daily UVs for 7d/30d (hybrid overcount).
+  const uvRow = cal
     ? await db.prepare(
-      'SELECT visits, single_page, start_ts FROM dash_period WHERE site_id=? AND kind=?',
-    ).bind(siteId, kind).first<{ visits: number; single_page: number; start_ts: number }>()
-    : null;
-  const cubeOk = !!(cube && cubeWindowMatches(kind!, cube.start_ts, period));
-  let n = cubeOk ? cube!.visits : 0;
-  let single = cubeOk ? cube!.single_page : 0;
-  if (!cubeOk) {
-    const visits = await db.prepare(`
-      SELECT COUNT(*) AS n, SUM(pv<=1) AS single_page
-      FROM dash_visit WHERE site_id=? AND last>=? AND last<? AND first<?
-    `).bind(siteId, period.startTs, visHi, stop).first<{ n: number; single_page: number | null }>();
-    n = visits?.n ?? agg?.visits ?? 0;
-    single = visits?.single_page ?? agg?.single_page ?? 0;
-  }
-  const top = cubeOk
-    ? await db.prepare(`
-        SELECT key, visits AS n FROM dash_period_dim
-        WHERE site_id=? AND kind=? AND dim='source' AND visits IS NOT NULL
-        ORDER BY visits DESC LIMIT 1
-      `).bind(siteId, kind).first<{ key: string; n: number }>()
-    : await db.prepare(`
-        SELECT COALESCE(source,'(direct)') AS key, COUNT(*) AS n
-        FROM dash_visit WHERE site_id=? AND last>=? AND last<? AND first<? AND source IS NOT NULL
-        GROUP BY COALESCE(source,'(direct)') ORDER BY n DESC LIMIT 1
-      `).bind(siteId, period.startTs, visHi, stop).first<{ key: string; n: number }>();
+      'SELECT COUNT(*) AS n FROM dash_uv_all_day WHERE site_id=? AND day_ts>=? AND day_ts<?',
+    ).bind(siteId, period.startTs, stop).first<{ n: number }>()
+    : await db.prepare(
+      'SELECT COUNT(DISTINCT visitor_id) AS n FROM dash_uv_all_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<?',
+    ).bind(siteId, period.startTs, stop).first<{ n: number }>();
+  const sess = await db.prepare(ALERT_SESS_SQL)
+    .bind(siteId, period.startTs, period.endTs).first<{ sessions: number; bounce_rate_single: number | null }>();
+  const top = await db.prepare(ALERT_TOP_SOURCE_SQL)
+    .bind(siteId, period.startTs, period.endTs).first<{ key: string; n: number }>();
+  const n = sess?.sessions ?? 0;
   return {
     pv: agg?.pv ?? 0,
-    uv: agg?.uv ?? 0,
+    uv: uvRow?.n ?? 0,
     sessions: n,
     suspect_count: agg?.suspect_count ?? 0,
     bot_count: agg?.bot_count ?? 0,
@@ -1704,7 +1736,7 @@ export async function alertStatsFromSummary(
     zero: agg?.zero ?? 0,
     fake: agg?.fake ?? 0,
     search_ref: agg?.search_ref ?? 0,
-    bounce_rate_single: n > 0 ? Math.round((single / n) * 1e4) / 1e4 : null,
+    bounce_rate_single: sess?.bounce_rate_single ?? null,
     top_source: top ?? null,
   };
 }
