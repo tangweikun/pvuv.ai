@@ -7,9 +7,10 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { reportBreakdown, reportBuckets, reportInput, reportMetrics } from './plausible-report.ts';
-import { parsePeriod, type Filter, type Period } from './queries.ts';
+import { alerts, parsePeriod, quality, type Filter, type Period } from './queries.ts';
 import {
-  bucketIsSingleHour, bucketLeadingPartials, DASH_DIM_HOUR_DELETE_SQL, DASH_DIM_UV_DELETE_SQL,
+  bucketIsSingleHour, bucketLeadingPartials, CUBE_STAGING, CUBE_VISIT_REFERRER_SQL,
+  DASH_DIM_HOUR_DELETE_SQL, DASH_DIM_UV_DELETE_SQL,
   DASH_DIM_UV_LOOKUP_SQL, DASH_SESS_MIN_SQL, DASH_SITE_HOUR_RANGE_SQL, DASH_UV_DAY_FROM_HOUR_SQL,
   DASH_VISIT_SPAN_SQL, HOUR_MS, localHourStart, metricsFromSummary, pickRebuildHours,
   refreshSiteDashSummary, summaryCoverageOk,
@@ -98,7 +99,8 @@ function seed(): DatabaseSync {
       browser TEXT, os TEXT, region TEXT, city TEXT,
       utm_source TEXT, utm_term TEXT, utm_content TEXT,
       ft_source TEXT, ft_medium TEXT, ft_campaign TEXT,
-      revenue_usd REAL, revenue REAL, currency TEXT
+      revenue_usd REAL, revenue REAL, currency TEXT,
+      bot_flags INTEGER NOT NULL DEFAULT 0, ref_domain TEXT
     );
     CREATE INDEX idx_ev202612_session ON events_202612(session_id);
     CREATE INDEX idx_ev202612_site_ts ON events_202612(site_id, ts);
@@ -564,6 +566,27 @@ describe('generated report SQL on node:sqlite', () => {
     assert.match(src, /INSERT OR IGNORE INTO dash_dim_uv \(site_id, dim, hour_ts, key, visitor_id\)/);
     assert.match(src, /event NOT IN \$\{ENGAGEMENT\}/);
     assert.doesNotMatch(src, /json_each\(\?\)[^\n]*unpivot/);
+    assert.match(src, /WITH vis AS MATERIALIZED/);
+    assert.match(src, /LEFT JOIN vis USING\(key\) LEFT JOIN bnc USING\(key\)/);
+    assert.match(src, /kind === '30d' && gapsInWindow.length > 4/);
+    assert.doesNotMatch(src, /\(kind === '7d' \|\| kind === '30d' \|\| kind === '24h'\) && rebuiltHours.length > 4/);
+    assert.doesNotMatch(src, /kind LIKE '%\*'/);
+    assert.match(src, /CUBE_STAGING\(kind\)/);
+    assert.match(src, /idx_dash_dim_uv_day_vis/);
+    assert.doesNotMatch(src, /DELETE FROM dash_uv_day WHERE site_id=\? AND day_ts=\?(?! AND)/);
+    assert.match(src, /INSERT OR IGNORE INTO dash_uv_day/);
+    assert.match(src, /duration_sum\*1\.0/);
+    const cubeVis = await d1.prepare(`EXPLAIN QUERY PLAN ${CUBE_VISIT_REFERRER_SQL}`)
+      .bind(SITE, T0, NOW + 86_400_000, NOW + 1, SITE, T0, NOW, SITE, 'referrer', T0, NOW)
+      .all<{ detail: string }>();
+    const cubeVisDetails = cubeVis.results.map((r) => r.detail).join('\n');
+    assert.match(cubeVisDetails, /MATERIALIZE vis|CO-ROUTINE vis|SCAN vis/);
+    assert.doesNotMatch(cubeVisDetails, /SCAN v\b/);
+    assert.doesNotMatch(cubeVisDetails, /SCAN b\b/);
+    const pruneKind = await d1.prepare(
+      'EXPLAIN QUERY PLAN DELETE FROM dash_period_dim WHERE site_id=? AND kind=?',
+    ).bind(SITE, CUBE_STAGING('today')).all<{ detail: string }>();
+    assert.match(pruneKind.results.map((r) => r.detail).join('\n'), /dash_period_dim/);
   });
 
   it('stores today on dash_period so unfiltered totals do not scan visitor-hour rows', async () => {
@@ -618,6 +641,48 @@ describe('generated report SQL on node:sqlite', () => {
     assert.equal(await summaryCoverageOk(d1, SITE, period), true);
     const pages = await reportBreakdown(d1, SITE, 'page', period, 10, []);
     assert.equal(pages.some((r) => r.key === '/yesterday-only'), false);
+  });
+
+  it('serves quality and alerts from dash_* without scanning events', async () => {
+    const sqlite = seed();
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    const d1 = sqliteD1(sqlite);
+    const liveQ = await quality(d1, SITE, dayPeriod);
+    const liveA = await alerts(d1, SITE, dayPeriod);
+    await refreshUntilCovered(d1);
+    const sumQ = await quality(d1, SITE, dayPeriod);
+    const sumA = await alerts(d1, SITE, dayPeriod);
+    assert.equal(sumQ.totals.clean, liveQ.totals.clean);
+    assert.equal(sumQ.totals.suspect, liveQ.totals.suspect);
+    assert.equal(sumQ.totals.bot, liveQ.totals.bot);
+    assert.equal(sumQ.totals.crawler, liveQ.totals.crawler);
+    for (const flag of Object.keys(liveQ.flags)) {
+      assert.equal(sumQ.flags[flag] ?? 0, liveQ.flags[flag] ?? 0, flag);
+    }
+    assert.equal((sumQ.daily[0] as { clean_count: number } | undefined)?.clean_count, liveQ.totals.clean);
+    assert.equal(sumA.pv, liveA.pv);
+    assert.equal(sumA.stats.invalid, liveA.stats.invalid);
+    assert.equal(sumA.muted, liveA.muted);
+    const src = readFileSync(new URL('./dash-summary.ts', import.meta.url), 'utf8');
+    assert.match(src, /FROM dash_flag_hour/);
+    assert.match(src, /FROM dash_site_day/);
+  });
+
+  it('keeps the 24h cube at :00 before the :05 cron', async () => {
+    const sqlite = seed();
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    const d1 = sqliteD1(sqlite);
+    const at1605 = Date.UTC(2026, 11, 23, 16, 5, 0);
+    await refreshUntilCovered(d1, at1605);
+    const at1700 = Date.UTC(2026, 11, 23, 17, 0, 0);
+    const p24 = parsePeriod('24h', 'UTC', at1700);
+    assert.equal(await summaryCoverageOk(d1, SITE, p24), true);
+    const sources = await reportBreakdown(d1, SITE, 'source', p24, 10, []);
+    assert.ok(sources.length >= 1);
+    const cube = sqlite.prepare(
+      'SELECT start_ts FROM dash_period WHERE site_id=? AND kind=?',
+    ).get(SITE, '24h') as { start_ts: number };
+    assert.equal(cube.start_ts, Date.UTC(2026, 11, 22, 16, 0, 0));
   });
 });
 

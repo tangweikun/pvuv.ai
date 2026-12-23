@@ -2,9 +2,10 @@
  * Query layer shared by the api worker (token/owner auth) and the console
  * worker (same-origin session auth) — PROJECT_PLAN.md §10, M1 subset (§18.5).
  *
- * Freshness model: unfiltered overview / timeseries / breakdown read hourly
- * dash_* summaries (cron at :05, lag up to ~65 minutes). Filtered views and
- * missing coverage fall back to live events+sessions. Realtime is always live.
+ * Freshness model: unfiltered overview / timeseries / breakdown / quality /
+ * alerts read hourly dash_* summaries (cron at :05, lag up to ~65 minutes).
+ * Filtered views and missing coverage fall back to live events+sessions.
+ * Realtime is always live.
  * Overview / timeseries / breakdown responses are also cached for 45s after
  * auth (keyed by site + query, never by caller). Daily rollup_* tables are
  * not used for dashboard cards — they do not match 4689980 UV / visits /
@@ -16,6 +17,7 @@ import { localYMD, localMidnightUtc, localDaySpan, addDays, weekdayMon0, dayStr 
 import { monthSuffix, RESERVED_EVENTS_SQL } from '../../../shared/events';
 import { hasReportDimension, reportBreakdown, reportBuckets, reportMetrics, reportPercent, reportRevenue, type ReportRow } from './plausible-report';
 import { CONFIG } from '../../../shared/config.gen';
+import { alertStatsFromSummary, qualityFromSummary } from './dash-summary';
 
 // ---------------------------------------------------------------------------
 // periods: "7d" | "30d" | "90d" | calendar presets → inclusive day range
@@ -710,6 +712,10 @@ export async function breakdown(db: D1Database, siteId: string, dim: string, per
 // ---------------------------------------------------------------------------
 
 export async function quality(db: D1Database, siteId: string, period: Period, filters: Filter[] = []) {
+  if (!filters.length) {
+    const fromDash = await qualityFromSummary(db, siteId, period);
+    if (fromDash) return fromDash;
+  }
   const ef = evFilter(filters);
   // verdict totals: live from raw events over the whole span
   const ev = await eventsSiteAgg(db, siteId, period.startTs, period.endTs, filters);
@@ -789,13 +795,12 @@ const SOURCE_DIMS = new Set(['source', 'channel', 'referrer', 'utm_source', 'ft_
 
 export async function alerts(db: D1Database, siteId: string, period: Period, filters: Filter[] = []) {
   const A = { ...ALERT_DEFAULTS, ...(CONFIG.alerts ?? {}) };
-  // pv/verdicts + the flag tallies (datacenter / no-interaction / forged-search
-  // + search-referred pageviews) all come from one hybrid read: completed days
-  // from rollup_site_daily, only the current day live. Previously this scanned
-  // every raw event partition twice (aggregate + flag tallies) per load.
-  const ev = await siteAggHybrid(db, siteId, period, filters);
+  const fromDash = !filters.length ? await alertStatsFromSummary(db, siteId, period) : null;
+  // Unfiltered + coverage: dash_site_* (pv/flags) and dash_visit (bounce / top
+  // source). Filtered or missing coverage: rollup+today hybrid, then live sessions.
+  const ev = fromDash ?? await siteAggHybrid(db, siteId, period, filters);
   const pv = ev.pv;
-  const dc = ev.dc, zero = ev.zero, fake = ev.fake, searchPv = ev.search_ref;
+  const dc = ev.dc, zero = ev.zero, fake = ev.fake, searchPv = fromDash ? fromDash.search_ref : ev.search_ref;
 
   const stats = {
     pv, search_pv: searchPv, fake_search: fake, datacenter: dc,
@@ -805,13 +810,17 @@ export async function alerts(db: D1Database, siteId: string, period: Period, fil
   // ALWAYS — with how far it is from its line — not only once it trips (§11).
   if (pv < A.min_pageviews) return { alerts: [] as Alert[], pv, stats, thresholds: A, muted: true, filtered: filters.length > 0 };
 
-  const s = await sessionAgg(db, siteId, period.startTs, period.endTs, filters);
+  const s = fromDash
+    ? { sessions: fromDash.sessions, bounce_rate_single: fromDash.bounce_rate_single }
+    : await sessionAgg(db, siteId, period.startTs, period.endTs, filters);
   const sf = seFilter(filters);
-  const topSrc = await db.prepare(
-    `SELECT source AS key, COUNT(*) AS n FROM sessions
-     WHERE site_id = ? AND started_at >= ? AND started_at < ? AND source IS NOT NULL${sf.sql ? ` AND ${sf.sql}` : ''}
-     GROUP BY source ORDER BY n DESC LIMIT 1`,
-  ).bind(siteId, period.startTs, period.endTs, ...sf.binds).first<{ key: string; n: number }>();
+  const topSrc = fromDash
+    ? fromDash.top_source
+    : await db.prepare(
+      `SELECT source AS key, COUNT(*) AS n FROM sessions
+       WHERE site_id = ? AND started_at >= ? AND started_at < ? AND source IS NOT NULL${sf.sql ? ` AND ${sf.sql}` : ''}
+       GROUP BY source ORDER BY n DESC LIMIT 1`,
+    ).bind(siteId, period.startTs, period.endTs, ...sf.binds).first<{ key: string; n: number }>();
 
   const out: Alert[] = [];
   const pct = (x: number) => (x * 100).toFixed(1) + '%';

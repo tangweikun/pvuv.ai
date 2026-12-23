@@ -25,6 +25,10 @@ CREATE TABLE IF NOT EXISTS dash_site_hour (
   suspect         INTEGER NOT NULL DEFAULT 0,
   bot             INTEGER NOT NULL DEFAULT 0,
   crawler         INTEGER NOT NULL DEFAULT 0,
+  dc              INTEGER NOT NULL DEFAULT 0,
+  zero            INTEGER NOT NULL DEFAULT 0,
+  fake            INTEGER NOT NULL DEFAULT 0,
+  search_ref      INTEGER NOT NULL DEFAULT 0,
   visits          INTEGER NOT NULL DEFAULT 0,
   single_page     INTEGER NOT NULL DEFAULT 0,
   bounce_n        INTEGER NOT NULL DEFAULT 0,
@@ -138,6 +142,8 @@ CREATE TABLE IF NOT EXISTS dash_stage_event (
   ft_source    TEXT,
   ft_medium    TEXT,
   ft_campaign  TEXT,
+  bot_flags    INTEGER NOT NULL DEFAULT 0,
+  ref_domain   TEXT,
   revenue_usd  REAL,
   revenue      REAL,
   currency     TEXT,
@@ -169,6 +175,17 @@ CREATE TABLE IF NOT EXISTS dash_dim_uv_day (
   PRIMARY KEY (site_id, dim, day_ts, key, visitor_id)
 );
 CREATE INDEX IF NOT EXISTS idx_dash_dim_uv_day_site_day ON dash_dim_uv_day(site_id, day_ts);
+CREATE INDEX IF NOT EXISTS idx_dash_dim_uv_day_vis ON dash_dim_uv_day(site_id, day_ts, visitor_id);
+
+-- Per-hour bot-flag tallies for the quality evidence panel (one row per flag
+-- that fired). 7d/30d quality reads these instead of scanning raw pageviews.
+CREATE TABLE IF NOT EXISTS dash_flag_hour (
+  site_id  TEXT NOT NULL,
+  hour_ts  INTEGER NOT NULL,
+  flag     TEXT NOT NULL,
+  n        INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (site_id, hour_ts, flag)
+);
 
 CREATE TABLE IF NOT EXISTS dash_site_day (
   site_id            TEXT NOT NULL,
@@ -182,6 +199,10 @@ CREATE TABLE IF NOT EXISTS dash_site_day (
   suspect            INTEGER NOT NULL DEFAULT 0,
   bot                INTEGER NOT NULL DEFAULT 0,
   crawler            INTEGER NOT NULL DEFAULT 0,
+  dc                 INTEGER NOT NULL DEFAULT 0,
+  zero               INTEGER NOT NULL DEFAULT 0,
+  fake               INTEGER NOT NULL DEFAULT 0,
+  search_ref         INTEGER NOT NULL DEFAULT 0,
   visits             INTEGER NOT NULL DEFAULT 0,
   single_page        INTEGER NOT NULL DEFAULT 0,
   bounce_n           INTEGER NOT NULL DEFAULT 0,

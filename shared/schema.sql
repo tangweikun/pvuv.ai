@@ -267,6 +267,8 @@ CREATE TABLE dash_site_hour (
   revenue_events INTEGER NOT NULL DEFAULT 0,
   clean INTEGER NOT NULL DEFAULT 0, suspect INTEGER NOT NULL DEFAULT 0,
   bot INTEGER NOT NULL DEFAULT 0, crawler INTEGER NOT NULL DEFAULT 0,
+  dc INTEGER NOT NULL DEFAULT 0, zero INTEGER NOT NULL DEFAULT 0,
+  fake INTEGER NOT NULL DEFAULT 0, search_ref INTEGER NOT NULL DEFAULT 0,
   visits INTEGER NOT NULL DEFAULT 0, single_page INTEGER NOT NULL DEFAULT 0,
   bounce_n INTEGER NOT NULL DEFAULT 0, bounce_sum INTEGER NOT NULL DEFAULT 0,
   duration_n INTEGER NOT NULL DEFAULT 0, duration_sum INTEGER,
@@ -310,7 +312,8 @@ CREATE TABLE dash_stage_event (
   site_id TEXT NOT NULL, hour_ts INTEGER NOT NULL, id INTEGER, visitor_id TEXT, session_id TEXT,
   ts INTEGER NOT NULL, event TEXT NOT NULL, path TEXT, verdict TEXT,
   duration_ms INTEGER, scroll_depth INTEGER, browser TEXT, os TEXT, region TEXT, city TEXT,
-  utm_source TEXT, utm_term TEXT, utm_content TEXT, ft_source TEXT, ft_medium TEXT, ft_campaign TEXT,
+  utm_source TEXT, utm_term TEXT, utm_content TEXT,   ft_source TEXT, ft_medium TEXT, ft_campaign TEXT,
+  bot_flags INTEGER NOT NULL DEFAULT 0, ref_domain TEXT,
   revenue_usd REAL, revenue REAL, currency TEXT,
   source TEXT, country TEXT, device_type TEXT, channel TEXT, campaign TEXT, medium TEXT, referrer TEXT
 );
@@ -324,12 +327,19 @@ CREATE TABLE dash_dim_uv_day (
   visitor_id TEXT NOT NULL, PRIMARY KEY (site_id, dim, day_ts, key, visitor_id)
 );
 CREATE INDEX idx_dash_dim_uv_day_site_day ON dash_dim_uv_day(site_id, day_ts);
+CREATE INDEX idx_dash_dim_uv_day_vis ON dash_dim_uv_day(site_id, day_ts, visitor_id);
+CREATE TABLE dash_flag_hour (
+  site_id TEXT NOT NULL, hour_ts INTEGER NOT NULL, flag TEXT NOT NULL,
+  n INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (site_id, hour_ts, flag)
+);
 CREATE TABLE dash_site_day (
   site_id TEXT NOT NULL, day_ts INTEGER NOT NULL,
   pageviews INTEGER NOT NULL DEFAULT 0, events INTEGER NOT NULL DEFAULT 0,
   conversions INTEGER NOT NULL DEFAULT 0, revenue_usd REAL, revenue_events INTEGER NOT NULL DEFAULT 0,
   clean INTEGER NOT NULL DEFAULT 0, suspect INTEGER NOT NULL DEFAULT 0,
   bot INTEGER NOT NULL DEFAULT 0, crawler INTEGER NOT NULL DEFAULT 0,
+  dc INTEGER NOT NULL DEFAULT 0, zero INTEGER NOT NULL DEFAULT 0,
+  fake INTEGER NOT NULL DEFAULT 0, search_ref INTEGER NOT NULL DEFAULT 0,
   visits INTEGER NOT NULL DEFAULT 0, single_page INTEGER NOT NULL DEFAULT 0,
   bounce_n INTEGER NOT NULL DEFAULT 0, bounce_sum INTEGER NOT NULL DEFAULT 0,
   duration_n INTEGER NOT NULL DEFAULT 0, duration_sum INTEGER,
