@@ -185,12 +185,13 @@ cron 会回填当天（最多 24 个本地小时，每小时单独一笔 D1 事�
 （`period=24h` 需要 25 小时窗口；7d/30d 要等历史小时补齐后才有 cube）。
 已结束的小时在 `:00`–`:05` 之间仍可提供汇总；超过 40 天的汇总行会删掉，
 visitor-hour 粒度保留 25 小时。数字可能等到下一次 `:05` cron 才更新
-（最多约 65 分钟）。未筛选的 quality 读 `dash_site_*` 和 `dash_flag_hour`。
-未筛选的 alerts 读 `dash_period`（预设卡片）或对 `dash_site_day` /
-`dash_alert_source_*` 的 SUM（最多约 30 个日行）。cron 按
+（最多约 65 分钟）。未筛选的 quality 读 `dash_site_day` 和 `dash_flag_hour`。
+未筛选的 alerts 日历预设读 `dash_period`（7d/30d 的 UV 是每日 all-verdict
+访客之和，与 4689980 `siteAggHybrid` 一致）。24h alerts 的 PV/UV 是昨天整天
+加今天；bounce 与 top source 仍用滚动 24 小时窗口。cron 按
 `sessions.started_at` 预聚合全 verdict 的 `visitors_all`、`sessions_all`、
-`single_page_all` 和 top source（含 bot，与 4689980 一致，允许小时级延迟）。
-仪表盘 alerts 不再扫 `sessions` 或逐 visitor 的 UV 表。7d/30d quality
+`single_page_all` 和来源计数（含 bot）。有任意 hour 行时，alerts/quality
+在 `00:00`–`00:04` 仍读 dash_*，不扫 `sessions`。7d/30d quality
 在对应小时补齐后不再扫原始 pageview。24h cube 在 `:00`–`:05` 仍可读。
 不要为此打开 D1 付费附加功能。
 

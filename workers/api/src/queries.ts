@@ -796,9 +796,9 @@ const SOURCE_DIMS = new Set(['source', 'channel', 'referrer', 'utm_source', 'ft_
 export async function alerts(db: D1Database, siteId: string, period: Period, filters: Filter[] = []) {
   const A = { ...ALERT_DEFAULTS, ...(CONFIG.alerts ?? {}) };
   const fromDash = !filters.length ? await alertStatsFromSummary(db, siteId, period) : null;
-  // Unfiltered + coverage: dash_period / dash_site_* scalars (all-verdict UV,
-  // sessions.started_at bounce, top source), matching 4689980 including bots.
-  // Filtered or missing coverage: rollup+today hybrid.
+  // Unfiltered + dash_* present: dash_period / dash_site_day (hybrid daily UV
+  // like 4689980 siteAggHybrid, including bots) and hour sessions for 24h
+  // bounce / top source. Filtered or missing dash tables: rollup+today hybrid.
   const ev = fromDash ?? await siteAggHybrid(db, siteId, period, filters);
   const pv = ev.pv;
   const dc = ev.dc, zero = ev.zero, fake = ev.fake, searchPv = fromDash ? fromDash.search_ref : ev.search_ref;

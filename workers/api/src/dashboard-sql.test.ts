@@ -9,8 +9,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { reportBreakdown, reportBuckets, reportInput, reportMetrics } from './plausible-report.ts';
 import { alerts, parsePeriod, quality, type Filter, type Period } from './queries.ts';
 import {
-  ALERT_DAY_SQL, ALERT_HOUR_SQL, ALERT_PERIOD_SQL, ALERT_SESS_HOUR_SQL,
+  ALERT_DAY_SQL, ALERT_HOUR_SESS_SQL, ALERT_HOUR_SQL, ALERT_PERIOD_SQL, ALERT_SESS_HOUR_SQL,
   ALERT_SOURCE_DAY_SQL, ALERT_SOURCE_HOUR_SQL, ALERT_SOURCE_HOUR_INSERT_SQL,
+  alertHybridDayRange, alertStatsFromSummary,
   bucketIsSingleHour, bucketLeadingPartials, CUBE_STAGING, CUBE_VISIT_DIMS, cubeVisitJoinSql,
   DASH_DIM_HOUR_DELETE_SQL, DASH_DIM_UV_DELETE_SQL,
   DASH_DIM_UV_LOOKUP_SQL, DASH_SESS_MIN_SQL, DASH_SITE_HOUR_RANGE_SQL, DASH_UV_DAY_FROM_HOUR_SQL,
@@ -108,7 +109,13 @@ function seed(): DatabaseSync {
     CREATE INDEX idx_ev202612_site_ts ON events_202612(site_id, ts);
     CREATE TABLE rollup_site_daily (
       site_id TEXT, day TEXT, pv INTEGER DEFAULT 0, uv INTEGER DEFAULT 0,
-      sessions INTEGER DEFAULT 0, PRIMARY KEY (site_id, day)
+      sessions INTEGER DEFAULT 0,
+      bot_count INTEGER DEFAULT 0, suspect_count INTEGER DEFAULT 0,
+      crawler_count INTEGER DEFAULT 0, clean_count INTEGER DEFAULT 0,
+      conversions INTEGER DEFAULT 0, revenue_usd REAL DEFAULT 0,
+      dc_pv INTEGER DEFAULT 0, zero_pv INTEGER DEFAULT 0,
+      fake_pv INTEGER DEFAULT 0, search_ref_pv INTEGER DEFAULT 0,
+      PRIMARY KEY (site_id, day)
     );
     CREATE TABLE rollup_page_daily (
       site_id TEXT, day TEXT, hostname TEXT, path TEXT,
@@ -643,9 +650,15 @@ describe('generated report SQL on node:sqlite', () => {
     const cronSrc = await d1.prepare(`EXPLAIN QUERY PLAN ${ALERT_SOURCE_HOUR_INSERT_SQL}`)
       .bind(SITE, T0, SITE, T0, T0 + HOUR_MS).all<{ detail: string }>();
     assert.match(cronSrc.results.map((r) => r.detail).join('\n'), /idx_sess_site/);
+    const hourSess = await d1.prepare(`EXPLAIN QUERY PLAN ${ALERT_HOUR_SESS_SQL}`)
+      .bind(SITE, T0, NOW).all<{ detail: string }>();
+    assert.match(hourSess.results.map((r) => r.detail).join('\n'), /dash_site_hour/);
+    assert.doesNotMatch(hourSess.results.map((r) => r.detail).join('\n'), /sessions/);
     const alertFn = src.slice(src.indexOf('export async function alertStatsFromSummary'));
     assert.doesNotMatch(alertFn, /FROM sessions/);
     assert.doesNotMatch(alertFn, /dash_uv_all_/);
+    assert.match(src, /SUM\(visitors_all\) FROM dash_site_day/);
+    assert.match(src, /alertHybridDayRange/);
   });
 
   it('stores today on dash_period so unfiltered totals do not scan visitor-hour rows', async () => {
@@ -782,7 +795,122 @@ describe('generated report SQL on node:sqlite', () => {
     assert.ok(want.alerts.some((a) => a.id === 'source_concentration'));
     assert.deepEqual(got.alerts.map((a) => a.id).sort(), want.alerts.map((a) => a.id).sort());
   });
+
+  it('matches 4689980 7d pages_per_visitor using summed daily UVs', async () => {
+    const sqlite = seed();
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    const sess = sqlite.prepare(`
+      INSERT INTO sessions (
+        session_id, site_id, visitor_id, entry_page, exit_page, pageviews, is_bounce,
+        source, channel, started_at, last_active_at, last_pageview_at, verdict
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'clean')
+    `);
+    const ev = sqlite.prepare(`
+      INSERT INTO events_202612 (
+        site_id, visitor_id, session_id, ts, event, path, hostname, duration_ms, verdict
+      ) VALUES (?, ?, ?, ?, 'pageview', '/', 'ex.com', NULL, 'clean')
+    `);
+    let n = 0;
+    for (const day of [19, 20, 21, 22]) {
+      const count = day === 22 ? 14 : 12;
+      for (let i = 0; i < count; i++) {
+        const ts = Date.UTC(2026, 11, day, 10, i, 0);
+        sess.run(`s-ret-${n}`, SITE, 'v-ret', '/', '/', 1, 1, 'google', 'organic', ts, ts, ts);
+        ev.run(SITE, 'v-ret', `s-ret-${n}`, ts);
+        n++;
+      }
+    }
+    const d1 = sqliteD1(sqlite);
+    for (const day of [19, 20, 21, 22]) {
+      await refreshUntilCovered(d1, Date.UTC(2026, 11, day, 12, 5, 0));
+    }
+    await refreshUntilCovered(d1);
+    copyDashDaysToRollup(sqlite);
+    const p7 = parsePeriod('7d', 'UTC', NOW);
+    const cube = sqlite.prepare(
+      'SELECT visitors_all FROM dash_period WHERE site_id=? AND kind=?',
+    ).get(SITE, '7d') as { visitors_all: number } | undefined;
+    const summed = sqlite.prepare(
+      'SELECT COALESCE(SUM(visitors_all),0) AS n FROM dash_site_day WHERE site_id=? AND day_ts>=? AND day_ts<?',
+    ).get(SITE, p7.startTs, p7.endTs) as { n: number };
+    const distinct = sqlite.prepare(
+      'SELECT COUNT(DISTINCT visitor_id) AS n FROM dash_uv_all_day WHERE site_id=? AND day_ts>=? AND day_ts<?',
+    ).get(SITE, p7.startTs, p7.endTs) as { n: number };
+    if (cube) assert.equal(cube.visitors_all, summed.n);
+    assert.ok(summed.n > distinct.n);
+    const want = await deployedQueries.alerts(d1, SITE, p7);
+    const got = await alerts(d1, SITE, p7);
+    assert.equal(got.pv, want.pv);
+    assert.deepEqual(got.alerts.map((a) => a.id).sort(), want.alerts.map((a) => a.id).sort());
+    assert.equal(got.alerts.some((a) => a.id === 'pages_per_visitor'), false);
+    assert.equal(want.alerts.some((a) => a.id === 'pages_per_visitor'), false);
+  });
+
+  it('matches 4689980 24h alert PV from yesterday rollup plus today', async () => {
+    const sqlite = seed();
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    const d1 = sqliteD1(sqlite);
+    await refreshUntilCovered(d1, Date.UTC(2026, 11, 22, 23, 55, 0));
+    await refreshUntilCovered(d1);
+    copyDashDaysToRollup(sqlite);
+    const p24 = parsePeriod('24h', 'UTC', NOW);
+    const days = alertHybridDayRange(p24);
+    assert.equal(days.lo, Date.UTC(2026, 11, 22, 0, 0, 0));
+    assert.equal(days.hi, T1);
+    const want = await deployedQueries.alerts(d1, SITE, p24);
+    const got = await alerts(d1, SITE, p24);
+    assert.equal(got.pv, want.pv);
+    const q = await quality(d1, SITE, p24);
+    assert.equal(
+      q.totals.clean + q.totals.suspect + q.totals.bot + q.totals.crawler,
+      got.pv,
+    );
+  });
+
+  it('serves alerts from dash_* just after midnight without a live fallback', async () => {
+    const sqlite = seed();
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    const d1 = sqliteD1(sqlite);
+    await refreshUntilCovered(d1, Date.UTC(2026, 11, 22, 23, 55, 0));
+    const midnight = Date.UTC(2026, 11, 23, 0, 3, 0);
+    const today = parsePeriod('today', 'UTC', midnight);
+    assert.equal(await summaryCoverageOk(d1, SITE, today), false);
+    const stats = await alertStatsFromSummary(d1, SITE, today);
+    assert.ok(stats);
+    await alerts(d1, SITE, today);
+    const p24 = parsePeriod('24h', 'UTC', midnight);
+    const a24 = await alerts(d1, SITE, p24);
+    const q24 = await quality(d1, SITE, p24);
+    assert.equal(
+      q24.totals.clean + q24.totals.suspect + q24.totals.bot + q24.totals.crawler,
+      a24.pv,
+    );
+  });
 });
+
+function copyDashDaysToRollup(db: DatabaseSync) {
+  const rows = db.prepare(`
+    SELECT day_ts, visitors_all, sessions_all, clean, suspect, bot, crawler, dc, zero, fake, search_ref
+    FROM dash_site_day WHERE site_id=?
+  `).all(SITE) as Array<{
+    day_ts: number; visitors_all: number; sessions_all: number;
+    clean: number; suspect: number; bot: number; crawler: number;
+    dc: number; zero: number; fake: number; search_ref: number;
+  }>;
+  const ins = db.prepare(`
+    INSERT OR REPLACE INTO rollup_site_daily (
+      site_id, day, pv, uv, sessions, clean_count, suspect_count, bot_count, crawler_count,
+      dc_pv, zero_pv, fake_pv, search_ref_pv
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  for (const r of rows) {
+    const day = new Date(r.day_ts).toISOString().slice(0, 10);
+    ins.run(
+      SITE, day, r.clean + r.suspect + r.bot + r.crawler, r.visitors_all, r.sessions_all,
+      r.clean, r.suspect, r.bot, r.crawler, r.dc, r.zero, r.fake, r.search_ref,
+    );
+  }
+}
 
 function seedBotAlerts(kind: 'ppv' | 'spam'): DatabaseSync {
   const db = seed();

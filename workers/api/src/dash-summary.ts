@@ -8,10 +8,10 @@
  * Each refreshWindow is one local hour (one D1 transaction). Cubes stage into
  * kind+'*' then swap in one transaction. Calendar cards read dash_period /
  * dash_period_dim / dash_site_day / dash_site_hour, not visitor-hour grains.
- * 00:00–00:04 UTC today falls back to live (small). Rolling 24h uses an
- * hour-aligned cube when coverage exists. Unfiltered alerts read dash_period
- * (or SUM of dash_site_day / dash_alert_source_*) — cron stores all-verdict
- * visitors_all / sessions_all / single_page_all keyed by sessions.started_at.
+ * 00:00–00:04 UTC today falls back to live for overview (small). Unfiltered
+ * alerts/quality stay on dash_* when any hour row exists. 7d/30d alert UV is
+ * SUM of daily visitors_all (4689980 hybrid). 24h alert PV/UV is yesterday's
+ * local day plus today, with bounce from the rolling 24h hour window.
  */
 
 import { monthSuffix, eventsTableName, RESERVED_EVENTS_SQL } from '../../../shared/events';
@@ -1051,8 +1051,9 @@ async function rebuildCubes(
             GROUP BY session_id HAVING SUM(dwell_ms) IS NOT NULL
           )),
           COALESCE(d.dc,0), COALESCE(d.zero,0), COALESCE(d.fake,0), COALESCE(d.search_ref,0),
-          COALESCE((SELECT COUNT(DISTINCT visitor_id) FROM ${range.calendar ? 'dash_uv_all_day' : 'dash_uv_all_hour'}
-            WHERE site_id=? AND ${uvCol}>=? AND ${uvCol}<?),0),
+          ${range.calendar
+            ? `COALESCE((SELECT SUM(visitors_all) FROM dash_site_day WHERE site_id=? AND day_ts>=? AND day_ts<?),0)`
+            : `COALESCE((SELECT COUNT(DISTINCT visitor_id) FROM dash_uv_all_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<?),0)`},
           COALESCE((SELECT SUM(sessions_all) FROM ${siteTable} WHERE site_id=? AND ${siteCol}>=? AND ${siteCol}<?),0),
           COALESCE((SELECT SUM(single_page_all) FROM ${siteTable} WHERE site_id=? AND ${siteCol}>=? AND ${siteCol}<?),0),
           (SELECT source FROM (
@@ -1139,6 +1140,31 @@ export async function refreshAllDashSummaries(
       console.error('dash-summary failed', site.site_id, err);
     }
   }
+}
+
+/** True when dash_* exists for this site so alerts/quality can stay off live
+ *  scans (including 00:00–00:04, when today has no closed hour yet). */
+async function dashSummaryReadable(db: D1Database, siteId: string, period: Period): Promise<boolean> {
+  if (!await dashTablesReady(db)) return false;
+  if (await summaryCoverageOk(db, siteId, period)) return true;
+  const row = await db.prepare(
+    'SELECT 1 AS ok FROM dash_site_hour WHERE site_id=? LIMIT 1',
+  ).bind(siteId).first<{ ok: number }>();
+  return !!row;
+}
+
+/** Calendar-day span 4689980 siteAggHybrid uses for alert PV/UV (yesterday's
+ *  full local day + today when the period includes today; not a rolling 24h). */
+export function alertHybridDayRange(period: Period): { lo: number; hi: number } {
+  const startY = localYMD(period.startTs, period.tz);
+  const lo = localDaySpan(period.tz, startY.y, startY.m0, startY.d).startTs;
+  const t = localYMD(period.now, period.tz);
+  const todayStr = dayStr(t.y, t.m0, t.d);
+  const includesToday = period.start <= todayStr && todayStr <= period.end;
+  if (includesToday) {
+    return { lo, hi: localDaySpan(period.tz, t.y, t.m0, t.d).endTs };
+  }
+  return { lo, hi: period.endTs };
 }
 
 export async function summaryCoverageOk(
@@ -1718,23 +1744,21 @@ export type QualitySummary = {
 export async function qualityFromSummary(
   db: D1Database, siteId: string, period: Period,
 ): Promise<QualitySummary | null> {
-  if (!await summaryCoverageOk(db, siteId, period)) return null;
+  if (!await dashSummaryReadable(db, siteId, period)) return null;
   const stop = Math.min(period.endTs, period.now + 1);
-  const cal = !period.subDay;
-  const grain = cal ? 'dash_site_day' : 'dash_site_hour';
-  const col = cal ? 'day_ts' : 'hour_ts';
+  const days = alertHybridDayRange(period);
   const totals = await db.prepare(`
     SELECT COALESCE(SUM(clean),0) AS clean, COALESCE(SUM(suspect),0) AS suspect,
            COALESCE(SUM(bot),0) AS bot, COALESCE(SUM(crawler),0) AS crawler
-    FROM ${grain} WHERE site_id=? AND ${col}>=? AND ${col}<?
-  `).bind(siteId, period.startTs, stop).first<QualitySummary['totals']>();
+    FROM dash_site_day WHERE site_id=? AND day_ts>=? AND day_ts<?
+  `).bind(siteId, days.lo, days.hi).first<QualitySummary['totals']>();
   const dailyRows = await db.prepare(`
-    SELECT ${col} AS ts, COALESCE(SUM(clean+suspect+bot+crawler),0) AS pv, COALESCE(SUM(bot),0) AS bot_count,
+    SELECT day_ts AS ts, COALESCE(SUM(clean+suspect+bot+crawler),0) AS pv, COALESCE(SUM(bot),0) AS bot_count,
            COALESCE(SUM(suspect),0) AS suspect_count, COALESCE(SUM(crawler),0) AS crawler_count,
            COALESCE(SUM(clean),0) AS clean_count
-    FROM ${grain} WHERE site_id=? AND ${col}>=? AND ${col}<?
-    GROUP BY ${col} ORDER BY ${col}
-  `).bind(siteId, period.startTs, stop).all<{
+    FROM dash_site_day WHERE site_id=? AND day_ts>=? AND day_ts<?
+    GROUP BY day_ts ORDER BY day_ts
+  `).bind(siteId, days.lo, days.hi).all<{
     ts: number; pv: number; bot_count: number; suspect_count: number;
     crawler_count: number; clean_count: number;
   }>();
@@ -1760,7 +1784,7 @@ export async function qualityFromSummary(
     SELECT flag, SUM(n) AS n FROM dash_flag_hour
     WHERE site_id=? AND hour_ts>=? AND hour_ts<?
     GROUP BY flag
-  `).bind(siteId, period.startTs, stop).all<{ flag: string; n: number }>();
+  `).bind(siteId, days.lo, stop).all<{ flag: string; n: number }>();
   const flags: Record<string, number> = {};
   for (const n of ALL_FLAGS) flags[n] = 0;
   for (const r of flagRows.results) flags[r.flag] = r.n;
@@ -1799,6 +1823,11 @@ export const ALERT_HOUR_SQL =
           COALESCE(SUM(dc),0) AS dc, COALESCE(SUM(zero),0) AS zero,
           COALESCE(SUM(fake),0) AS fake, COALESCE(SUM(search_ref),0) AS search_ref
    FROM dash_site_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<?`;
+/** 24h bounce / session count: hour window, never SUM of hourly visitors_all. */
+export const ALERT_HOUR_SESS_SQL =
+  `SELECT COALESCE(SUM(sessions_all),0) AS sessions, COALESCE(SUM(single_page_all),0) AS single_page_all,
+          CASE WHEN COALESCE(SUM(sessions_all),0)>0 THEN ROUND(SUM(single_page_all)*1.0/SUM(sessions_all), 4) END AS bounce_rate_single
+   FROM dash_site_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<?`;
 export const ALERT_SOURCE_DAY_SQL =
   'SELECT source AS key, SUM(n) AS n FROM dash_alert_source_day WHERE site_id=? AND day_ts>=? AND day_ts<? GROUP BY source ORDER BY n DESC LIMIT 1';
 export const ALERT_SOURCE_HOUR_SQL =
@@ -1830,20 +1859,43 @@ function toAlertStats(
 export async function alertStatsFromSummary(
   db: D1Database, siteId: string, period: Period,
 ): Promise<AlertSummaryStats | null> {
-  if (!await summaryCoverageOk(db, siteId, period)) return null;
+  if (!await dashSummaryReadable(db, siteId, period)) return null;
   const kind = period.preset && (CUBE_KINDS as readonly string[]).includes(period.preset)
     ? period.preset : null;
+  // 24h: 4689980 siteAggHybrid sums yesterday's full local day + today for
+  // PV/UV/flags, and sessionAgg uses the rolling 24h for bounce / top source.
+  // Do not use the hour-aligned 24h cube for those alert fields.
+  if (period.subDay) return alertStats24h(db, siteId, period);
   if (kind) {
     const cube = await db.prepare(ALERT_PERIOD_SQL)
       .bind(siteId, kind).first<AlertAggRow>();
     if (cube && cubeWindowMatches(kind, cube.start_ts ?? 0, period)) return toAlertStats(cube);
   }
-  const stop = Math.min(period.endTs, period.now + 1);
-  const cal = !period.subDay;
-  const agg = await db.prepare(cal ? ALERT_DAY_SQL : ALERT_HOUR_SQL)
-    .bind(siteId, period.startTs, stop).first<AlertAggRow>();
-  const top = await db.prepare(cal ? ALERT_SOURCE_DAY_SQL : ALERT_SOURCE_HOUR_SQL)
-    .bind(siteId, period.startTs, stop).first<{ key: string; n: number }>();
+  const days = alertHybridDayRange(period);
+  const agg = await db.prepare(ALERT_DAY_SQL)
+    .bind(siteId, days.lo, days.hi).first<AlertAggRow>();
+  const top = await db.prepare(ALERT_SOURCE_DAY_SQL)
+    .bind(siteId, days.lo, days.hi).first<{ key: string; n: number }>();
   if (!agg) return null;
   return toAlertStats(agg, top);
+}
+
+async function alertStats24h(
+  db: D1Database, siteId: string, period: Period,
+): Promise<AlertSummaryStats | null> {
+  const days = alertHybridDayRange(period);
+  const agg = await db.prepare(ALERT_DAY_SQL)
+    .bind(siteId, days.lo, days.hi).first<AlertAggRow>();
+  const stop = Math.min(period.endTs, period.now + 1);
+  const hourLo = localHourStart(period.startTs, period.tz);
+  const sess = await db.prepare(ALERT_HOUR_SESS_SQL)
+    .bind(siteId, hourLo, stop).first<{ sessions: number; bounce_rate_single: number | null }>();
+  const top = await db.prepare(ALERT_SOURCE_HOUR_SQL)
+    .bind(siteId, hourLo, stop).first<{ key: string; n: number }>();
+  if (!agg) return null;
+  return toAlertStats({
+    ...agg,
+    sessions: sess?.sessions ?? 0,
+    bounce_rate_single: sess?.bounce_rate_single ?? null,
+  }, top);
 }

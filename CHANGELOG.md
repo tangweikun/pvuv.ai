@@ -87,8 +87,13 @@ breaking changes, always with a D1 migration and upgrade notes in
   `dash_period` (or a SUM of at most 30 `dash_site_day` rows plus
   `dash_alert_source_*`): cron stores all-verdict `visitors_all` /
   `sessions_all` / `single_page_all` and per-source session counts keyed by
-  `sessions.started_at`, including bots, matching 4689980 except hourly lag.
-  Dashboard alert SELECTs do not scan `sessions` or `dash_uv_all_*`.
+  `sessions.started_at`, including bots. 7d/30d `visitors_all` is the sum of
+  daily UVs (4689980 `siteAggHybrid`), not COUNT(DISTINCT) across the window.
+  24h alert PV/UV is yesterday's full local day plus today; bounce / top
+  source stay on the rolling 24h hour window. Alerts/quality keep reading
+  dash_* at `00:00`–`00:04` when any hour row exists so midnight does not
+  scan `sessions`. Dashboard alert SELECTs do not scan `sessions` or
+  `dash_uv_all_*`.
   `pruneDash` deletes exact staging kinds, not `kind LIKE '%*'`.
 - Dashboard loads fetch overview first, then the chart and primary cards,
   then country/browser/goals, then quality and alerts (`insightsReady`
