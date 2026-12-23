@@ -1,4 +1,4 @@
-import { SESSION_IDLE_MS } from '../../../shared/ids';
+import { SESSION_IDLE_MS, SESSION_MAX_SPAN_MS } from '../../../shared/ids';
 import { RESERVED_EVENTS_SQL } from '../../../shared/events';
 import { addDays, dayStr, localMidnightUtc, localYMD, tzOffsetMs, weekdayMon0 } from '../../../shared/tz';
 import { type Period, type Filter, eventTables, ApiError } from './queries';
@@ -187,7 +187,8 @@ function legacyTabCtes(visitFilters: string[]): string {
 async function minCandidateStartedAt(
   db: D1Database, siteId: string, startTs: number, stop: number,
 ): Promise<number | null> {
-  const row = await db.prepare(CANDIDATE_LOOKBACK_SQL).bind(siteId, startTs, stop).first<{ lo: number | null }>();
+  const row = await db.prepare(CANDIDATE_LOOKBACK_SQL)
+    .bind(siteId, startTs, stop + SESSION_MAX_SPAN_MS, stop).first<{ lo: number | null }>();
   return row?.lo ?? null;
 }
 

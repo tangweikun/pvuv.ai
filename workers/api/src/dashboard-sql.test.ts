@@ -10,9 +10,9 @@ import { reportBreakdown, reportBuckets, reportInput, reportMetrics } from './pl
 import { parsePeriod, type Filter, type Period } from './queries.ts';
 import {
   bucketIsSingleHour, bucketLeadingPartials, DASH_DIM_HOUR_DELETE_SQL, DASH_DIM_UV_DELETE_SQL,
-  DASH_DIM_UV_LOOKUP_SQL, DASH_SESS_MIN_SQL, DASH_SITE_HOUR_RANGE_SQL, DASH_VISIT_SPAN_SQL, HOUR_MS,
-  localHourStart, metricsFromSummary, pickRebuildHours, refreshSiteDashSummary,
-  summaryCoverageOk,
+  DASH_DIM_UV_LOOKUP_SQL, DASH_SESS_MIN_SQL, DASH_SITE_HOUR_RANGE_SQL, DASH_UV_DAY_FROM_HOUR_SQL,
+  DASH_VISIT_SPAN_SQL, HOUR_MS, localHourStart, metricsFromSummary, pickRebuildHours,
+  refreshSiteDashSummary, summaryCoverageOk,
 } from './dash-summary.ts';
 
 async function refreshUntilCovered(d1: D1Database, now = NOW) {
@@ -393,6 +393,12 @@ describe('generated report SQL on node:sqlite', () => {
       kpis(await deployed.reportMetrics(d1, SITE, p24mid, reportBuckets(p24mid, 'total'), [])),
     );
     assert.equal(localHourStart(dayPeriod.startTs, 'UTC'), dayPeriod.startTs);
+    const pages = await reportBreakdown(d1, SITE, 'page', dayPeriod, 10, []);
+    const scroll = pages.find((r) => r.key === '/x');
+    assert.ok(scroll);
+    assert.equal(scroll!.time_on_page ?? null, null);
+    const exits = await reportBreakdown(d1, SITE, 'exit_page', dayPeriod, 10, []);
+    assert.ok(exits.some((r) => typeof r.exit_rate === 'number'));
   });
 
   it('looks up one dimension via the dash_dim_uv primary key without sqlite_stat1', async () => {
@@ -529,9 +535,18 @@ describe('generated report SQL on node:sqlite', () => {
     assert.doesNotMatch(src, /ALL_DIMS\.map\(dimHourSelect\)\.join/);
     assert.match(src, /for \(const spec of \[\.\.\.EVENT_DIMS/);
     const sess = await d1.prepare(`EXPLAIN QUERY PLAN ${DASH_SESS_MIN_SQL}`)
-      .bind(SITE, T0, NOW).all<{ detail: string }>();
+      .bind(SITE, T0, NOW + HOUR_MS, NOW).all<{ detail: string }>();
     assert.match(sess.results.map((r) => r.detail).join('\n'), /idx_sess_site_last_active/);
-    assert.doesNotMatch(sess.results.map((r) => r.detail).join('\n'), /started_at<\?\)/);
+    assert.match(DASH_SESS_MIN_SQL, /last_active_at<\?/);
+    const uvDayPlan = await d1.prepare(`EXPLAIN QUERY PLAN ${DASH_UV_DAY_FROM_HOUR_SQL}`)
+      .bind(T0, SITE, T0).all<{ detail: string }>();
+    const uvDayDetails = uvDayPlan.results.map((r) => r.detail).join('\n');
+    assert.match(uvDayDetails, /dash_uv_hour/);
+    assert.match(uvDayDetails, /hour_ts/);
+    assert.doesNotMatch(uvDayDetails, /json_each/);
+    assert.match(src, /FROM dash_uv_hour WHERE site_id=\? AND hour_ts=\?/);
+    assert.match(src, /COUNT\(dwell\) AS dwell_n/);
+    assert.match(src, /kind\+'\*'/);
     const periodPlan = await d1.prepare(
       'EXPLAIN QUERY PLAN SELECT * FROM dash_period WHERE site_id=? AND kind=?',
     ).bind(SITE, 'today').all<{ detail: string }>();
@@ -568,6 +583,41 @@ describe('generated report SQL on node:sqlite', () => {
     const pages = await reportBreakdown(d1, SITE, 'page', dayPeriod, 10, []);
     const nonEntry = pages.find((r) => r.key === '/b' || r.key === '/c' || r.key === '/in');
     if (nonEntry) assert.equal(nonEntry.sessions ?? null, null);
+    const exits = await reportBreakdown(d1, SITE, 'exit_page', dayPeriod, 10, []);
+    assert.ok(exits.some((r) => typeof r.exit_rate === 'number'));
+    const leftover = sqlite.prepare(
+      "SELECT COUNT(*) AS n FROM dash_period_dim WHERE site_id=? AND kind LIKE '%*'",
+    ).get(SITE) as { n: number };
+    assert.equal(leftover.n, 0);
+    const seven = parsePeriod('7d', 'UTC', NOW);
+    const sevenTotal = await reportMetrics(d1, SITE, seven, reportBuckets(seven, 'total'), []);
+    const daySum = sqlite.prepare(
+      'SELECT COALESCE(SUM(visits),0) AS visits FROM dash_site_day WHERE site_id=? AND day_ts>=? AND day_ts<?',
+    ).get(SITE, seven.startTs, seven.endTs) as { visits: number };
+    // Cross-midnight visits are counted once for the period, not once per day.
+    assert.ok((sevenTotal[0]?.visits ?? 0) <= daySum.visits);
+  });
+
+  it('does not serve yesterday breakdowns as today across midnight', async () => {
+    const sqlite = seed();
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    sqlite.exec(`
+      INSERT INTO dash_site_hour (site_id, hour_ts, pageviews, events, conversions, revenue_events,
+        clean, suspect, bot, crawler, visits, single_page, bounce_n, bounce_sum, duration_n, visitors,
+        converted_visitors, engage_n, updated_at)
+      VALUES ('${SITE}', ${T1}, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ${T1 + 5 * 60_000});
+      INSERT INTO dash_period (site_id, kind, start_ts, end_ts, pageviews, events, conversions,
+        revenue_events, clean, suspect, bot, crawler, visits, single_page, bounce_n, bounce_sum,
+        duration_n, visitors, converted_visitors, engage_n, updated_at)
+      VALUES ('${SITE}', 'today', ${T0}, ${T1}, 1, 1, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 0, ${T1});
+      INSERT INTO dash_period_dim (site_id, kind, dim, key, uv, pageviews, events, pv_clean, sales)
+      VALUES ('${SITE}', 'today', 'page', '/yesterday-only', 1, 1, 1, 1, 0);
+    `);
+    const d1 = sqliteD1(sqlite);
+    const period = parsePeriod('today', 'UTC', T1 + 6 * 60_000);
+    assert.equal(await summaryCoverageOk(d1, SITE, period), true);
+    const pages = await reportBreakdown(d1, SITE, 'page', period, 10, []);
+    assert.equal(pages.some((r) => r.key === '/yesterday-only'), false);
   });
 });
 

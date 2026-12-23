@@ -64,7 +64,21 @@ breaking changes, always with a D1 migration and upgrade notes in
   65 minutes. After 0024, the first hourly cron is enough for unfiltered
   `period=today` (after `:05`; `00:00`–`00:04` UTC still live, small
   volume). `24h` needs the 25h window. 7d needs ~7 further hourly crons
-  of history; 30d ~30.
+  of history; 30d ~30. Cron UV-day merges bind `hour_ts=?` (PK seek, not
+  `json_each` over stored history). Session lookback has `last_active_at<?`.
+  Cubes stage into `kind*` and swap in one transaction so breakdowns are
+  never half-built. Breakdown cubes require `start_ts` to match the period
+  (no yesterday cards on the new UTC day). 7d/30d totals count overlapping
+  `dash_visit` rows and session engagement once, not a sum of daily visits
+  or `engage_n`. Bounce/duration use `metric_start` in the period.
+  `time_on_page` is `COUNT(dwell)` (scroll-only sessions are excluded).
+  Recent `dash_uv_day` rows are deleted and rebuilt so re-verdicted bots
+  drop out. Yesterday cubes keep rebuilding for 3h after midnight. Rolling
+  `24h` uses an hour-aligned cube when the hot window is already filled;
+  otherwise complete hours read `dash_site_hour` and only the leading
+  fragment scans visitor grains. Quality still scans raw pageviews for
+  flag tallies and can overload D1 on a large 7d/30d window; alerts use
+  rollup+today except `sessionAgg` / top source.
 - Dashboard loads fetch overview first, then the chart and primary cards,
   then country/browser/goals, then quality and alerts (`insightsReady`
   waits for that third wave, not only for page).
