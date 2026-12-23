@@ -18,50 +18,73 @@ export const SESSION_BREAKDOWN_DIMS = new Set([
   'utm_campaign', 'utm_medium',
 ]);
 
-/** entry/exit live on sessions; the fast path filters the real columns. */
-export const SESSION_VISIT_PAGE_DIMS: Record<string, string> = {
-  entry_page: 'entry_page',
-  exit_page: 'exit_page',
-};
-
 /**
- * Visit rows in the legacy path come from `normal`: not bot/crawler, not
- * engagement, not identify. Session-table equivalent: drop bot/crawler
- * verdicts, and drop sessions that never recorded a pageview (identify-only
- * and engagement-only leave pageviews at 0).
+ * Same cut as the `normal` CTE in plausible-report.ts: not engagement, not
+ * identify, not bot/crawler. pageviews is not part of this test — form_start,
+ * outbound_click, and other ordinary events still make a visit.
  */
-export const SESSION_VISIT_PREDICATE =
-  "verdict NOT IN ('bot','crawler') AND pageviews > 0";
+export const VISIT_ENGAGEMENT_EVENTS = "('page_leave','page_pulse','engagement')";
 
-export function sessionVisitPredicate(alias = ''): string {
+export const VISIT_EVENT_PREDICATE =
+  `event NOT IN ${VISIT_ENGAGEMENT_EVENTS} AND event<>'identify' AND verdict NOT IN ('bot','crawler')`;
+
+export function visitEventPredicate(alias = ''): string {
   const col = alias ? `${alias}.` : '';
-  return `${col}verdict NOT IN ('bot','crawler') AND ${col}pageviews > 0`;
+  return `${col}event NOT IN ${VISIT_ENGAGEMENT_EVENTS} AND ${col}event<>'identify' AND ${col}verdict NOT IN ('bot','crawler')`;
+}
+
+const ENGAGEMENT_EVENT_SET = new Set(['page_leave', 'page_pulse', 'engagement']);
+
+/** True when this event would enter the old `normal` CTE and therefore a visit. */
+export function eventCountsAsVisit(event: string, verdict: string): boolean {
+  return !ENGAGEMENT_EVENT_SET.has(event) && event !== 'identify'
+    && verdict !== 'bot' && verdict !== 'crawler';
+}
+
+/** A session is a visit if any of its events would have entered `normal`. */
+export function sessionCountsAsVisit(events: { event: string; verdict: string }[]): boolean {
+  return events.some((e) => eventCountsAsVisit(e.event, e.verdict));
 }
 
 export function hasEventLevelFilter(filters: { dim: string }[]): boolean {
   return filters.some((f) => EVENT_LEVEL_DIMS.has(f.dim));
 }
 
-/** True when a breakdown can be grouped from sessions without changing keys. */
-export function canBreakdownFromSessions(dim: string, filters: { dim: string }[]): boolean {
-  return SESSION_BREAKDOWN_DIMS.has(dim) && !hasEventLevelFilter(filters);
+export function hasVisitPageFilter(filters: { dim: string }[]): boolean {
+  return filters.some((f) => f.dim === 'entry_page' || f.dim === 'exit_page');
 }
 
 /**
- * Visits + bounce/duration from the sessions row, used when the site has no
- * legacy tab-scoped sessions to split. Regular visits are 1:1 with sessions:
- * bounce is sessions.is_bounce, duration is last_pageview_at − started_at.
- * `visitWhere` must use entry_page / exit_page, not SELECT aliases.
+ * True when a breakdown can be grouped from sessions without changing keys.
+ * entry_page / exit_page filters fall back: sessions.entry_page is the first
+ * event's path, while the old visit entry is the first pageview. The report
+ * path rebuilds those from events.
+ */
+export function canBreakdownFromSessions(dim: string, filters: { dim: string }[]): boolean {
+  return SESSION_BREAKDOWN_DIMS.has(dim) && !hasEventLevelFilter(filters) && !hasVisitPageFilter(filters);
+}
+
+/**
+ * Visits from already-materialized `raw`, matching `normal`/`assembled` without
+ * tab splitting. Bounce/duration still come from the sessions row.
+ * `visitWhere` uses the pageview-based `entry` / `exit` aliases, same as the
+ * legacy CTE — not sessions.entry_page / exit_page (first event vs last
+ * pageview-or-first-event).
  */
 export function sessionVisitCtes(visitWhere: string): string {
-  const extra = [SESSION_VISIT_PREDICATE, visitWhere].filter(Boolean).join(' AND ');
+  const pred = visitEventPredicate('e');
+  const extra = visitWhere ? ` WHERE ${visitWhere}` : '';
   return `, visits AS MATERIALIZED (
-      SELECT session_id, 0 AS visit_no, started_at AS first,
-        COALESCE(last_pageview_at, last_active_at) AS last,
-        pageviews AS pv, last_pageview_at AS last_pageview,
-        entry_page AS entry, exit_page AS exit
-      FROM candidates
-      WHERE ${extra}
+      SELECT * FROM (
+        SELECT e.session_id, 0 AS visit_no, MIN(e.ts) AS first, MAX(e.ts) AS last,
+          SUM(e.event='pageview') AS pv,
+          MAX(e.ts) FILTER (WHERE e.event='pageview') AS last_pageview,
+          SUBSTR(MIN(printf('%016d%016d',e.ts,e.id)||e.path) FILTER (WHERE e.event='pageview'),33) AS entry,
+          SUBSTR(MAX(printf('%016d%016d',e.ts,e.id)||e.path) FILTER (WHERE e.event='pageview'),33) AS exit
+        FROM raw e
+        WHERE ${pred}
+        GROUP BY e.session_id
+      ) assembled${extra}
     ), pvuv_visits AS (
       SELECT v.*,
         c.started_at AS metric_start,

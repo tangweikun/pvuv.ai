@@ -2,12 +2,14 @@ import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   canBreakdownFromSessions,
+  eventCountsAsVisit,
   hasEventLevelFilter,
+  hasVisitPageFilter,
   LEGACY_TAB_SQL,
-  SESSION_VISIT_PAGE_DIMS,
-  SESSION_VISIT_PREDICATE,
+  sessionCountsAsVisit,
   sessionVisitCtes,
-  sessionVisitPredicate,
+  VISIT_EVENT_PREDICATE,
+  visitEventPredicate,
 } from './dashboard-opt.ts';
 import {
   cachedDashboardJson,
@@ -31,14 +33,14 @@ describe('event vs session breakdown plans', () => {
     assert.equal(hasEventLevelFilter([{ dim: 'browser' }]), true);
   });
 
-  it('does not treat entry_page/exit_page as event-level, so the session path still applies them', () => {
+  it('falls back when entry_page/exit_page filters would use first-event path instead of first pageview', () => {
     assert.equal(hasEventLevelFilter([{ dim: 'entry_page' }]), false);
-    assert.equal(hasEventLevelFilter([{ dim: 'exit_page' }]), false);
-    assert.equal(canBreakdownFromSessions('source', [{ dim: 'entry_page' }]), true);
-    assert.equal(canBreakdownFromSessions('country', [{ dim: 'exit_page' }]), true);
-    assert.equal(canBreakdownFromSessions('device', [{ dim: 'entry_page' }, { dim: 'source' }]), true);
-    assert.equal(SESSION_VISIT_PAGE_DIMS.entry_page, 'entry_page');
-    assert.equal(SESSION_VISIT_PAGE_DIMS.exit_page, 'exit_page');
+    assert.equal(hasVisitPageFilter([{ dim: 'entry_page' }]), true);
+    assert.equal(hasVisitPageFilter([{ dim: 'exit_page' }]), true);
+    assert.equal(canBreakdownFromSessions('source', [{ dim: 'entry_page' }]), false);
+    assert.equal(canBreakdownFromSessions('country', [{ dim: 'exit_page' }]), false);
+    assert.equal(canBreakdownFromSessions('device', [{ dim: 'entry_page' }, { dim: 'source' }]), false);
+    assert.equal(canBreakdownFromSessions('source', [{ dim: 'utm_campaign' }]), true);
   });
 
   it('allows source/country/device from sessions only without event filters', () => {
@@ -50,9 +52,10 @@ describe('event vs session breakdown plans', () => {
     assert.equal(canBreakdownFromSessions('browser', []), false);
   });
 
-  it('builds visit CTEs from sessions without tab reconstruction', () => {
+  it('builds visit CTEs from ordinary events without tab reconstruction', () => {
     const sql = sessionVisitCtes('');
-    assert.match(sql, /FROM candidates/);
+    assert.match(sql, /FROM raw e/);
+    assert.match(sql, /JOIN candidates c/);
     assert.match(sql, /is_bounce/);
     assert.match(sql, /last_pageview_at/);
     assert.match(sql, /0 AS visit_no/);
@@ -60,21 +63,55 @@ describe('event vs session breakdown plans', () => {
     assert.doesNotMatch(sql, /tab_parts/);
   });
 
-  it('excludes bot/crawler and pageview-less sessions from visit aggregates', () => {
+  it('excludes bot/crawler per event, not by the session verdict or pageviews', () => {
     const sql = sessionVisitCtes('');
-    assert.match(sql, /verdict NOT IN \('bot','crawler'\)/);
-    assert.match(sql, /pageviews > 0/);
-    assert.equal(SESSION_VISIT_PREDICATE.includes("verdict NOT IN ('bot','crawler')"), true);
-    assert.equal(sessionVisitPredicate('c'), "c.verdict NOT IN ('bot','crawler') AND c.pageviews > 0");
-    assert.doesNotMatch(sql, /WHERE\s*$/m);
+    assert.match(sql, /FROM raw e/);
+    assert.match(sql, /e\.verdict NOT IN \('bot','crawler'\)/);
+    assert.doesNotMatch(sql, /pageviews\s*>\s*0/);
+    assert.doesNotMatch(sql, /c\.verdict NOT IN/);
+    assert.equal(VISIT_EVENT_PREDICATE.includes("verdict NOT IN ('bot','crawler')"), true);
+    assert.equal(VISIT_EVENT_PREDICATE.includes('pageviews'), false);
+    assert.equal(
+      visitEventPredicate('e'),
+      "e.event NOT IN ('page_leave','page_pulse','engagement') AND e.event<>'identify' AND e.verdict NOT IN ('bot','crawler')",
+    );
   });
 
-  it('filters entry/exit on real session columns, not SELECT aliases', () => {
-    const sql = sessionVisitCtes("entry_page IN (SELECT value FROM json_each(?))");
-    assert.match(sql, /WHERE .*entry_page IN \(SELECT value FROM json_each\(\?\)\)/);
-    assert.doesNotMatch(sql, /WHERE entry=/);
-    assert.doesNotMatch(sql, /WHERE entry IN/);
-    assert.doesNotMatch(sql, /WHERE exit=/);
+  it('counts a no-pageview ordinary-event session as a visit, like the old normal CTE', () => {
+    for (const event of ['form_start', 'form_submit', 'outbound_click', 'play_start', 'board_clear', 'pageview']) {
+      assert.equal(eventCountsAsVisit(event, 'clean'), true, event);
+      assert.equal(eventCountsAsVisit(event, 'suspect'), true, event);
+      assert.equal(eventCountsAsVisit(event, 'bot'), false, event);
+      assert.equal(eventCountsAsVisit(event, 'crawler'), false, event);
+    }
+    assert.equal(eventCountsAsVisit('identify', 'clean'), false);
+    assert.equal(eventCountsAsVisit('page_leave', 'clean'), false);
+    assert.equal(eventCountsAsVisit('page_pulse', 'clean'), false);
+    assert.equal(eventCountsAsVisit('engagement', 'clean'), false);
+    assert.equal(sessionCountsAsVisit([{ event: 'form_start', verdict: 'clean' }]), true);
+    assert.equal(sessionCountsAsVisit([{ event: 'identify', verdict: 'clean' }]), false);
+    assert.equal(sessionCountsAsVisit([{ event: 'page_leave', verdict: 'clean' }]), false);
+    assert.equal(sessionCountsAsVisit([
+      { event: 'pageview', verdict: 'clean' },
+      { event: 'page_pulse', verdict: 'bot' },
+    ]), true);
+    assert.equal(sessionCountsAsVisit([
+      { event: 'form_submit', verdict: 'clean' },
+      { event: 'pageview', verdict: 'bot' },
+    ]), true);
+    const sql = sessionVisitCtes('');
+    assert.match(sql, /event<>'identify'/);
+    assert.match(sql, /event NOT IN \('page_leave','page_pulse','engagement'\)/);
+    assert.doesNotMatch(sql, /pageviews\s*>\s*0/);
+  });
+
+  it('builds entry/exit from first/last pageview on raw, then filters those aliases', () => {
+    const sql = sessionVisitCtes("entry IN (SELECT value FROM json_each(?))");
+    assert.match(sql, /FILTER \(WHERE e\.event='pageview'\)/);
+    assert.match(sql, /assembled WHERE entry IN \(SELECT value FROM json_each\(\?\)\)/);
+    assert.doesNotMatch(sql, /FROM candidates\s+WHERE/);
+    assert.doesNotMatch(sql, /entry_page IN/);
+    assert.doesNotMatch(sql, /exit_page IN/);
   });
 
   it('uses the tab-duration partial index predicate', () => {

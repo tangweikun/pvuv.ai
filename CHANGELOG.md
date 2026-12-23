@@ -19,7 +19,10 @@ breaking changes, always with a D1 migration and upgrade notes in
   not cached.
 - Sites without leftover tab-scoped sessions skip the cross-month event scan
   and visit reconstruction; source / country / device breakdowns without an
-  event-level filter read visit metrics from `sessions`.
+  event-level filter read visit metrics from `sessions`. Visits still follow
+  the old `normal` CTE: any non-engagement, non-identify, non-bot event
+  (including `form_start` with no pageview). Session `verdict` is not the
+  visit test. `entry_page` / `exit_page` stay first/last pageview.
 - Migration `0023_sessions_last_active_index.sql` adds
   `sessions(site_id, last_active_at)` so period windows do not scan a site's
   full session history. Apply with `npm run db:migrate:remote` when you are
