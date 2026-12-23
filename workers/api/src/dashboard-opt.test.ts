@@ -1,15 +1,22 @@
 import { describe, it, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  assembleVisit,
+  CANDIDATE_LOOKBACK_SQL,
   canBreakdownFromSessions,
   eventCountsAsVisit,
+  eventScanBindCount,
+  eventScanWhere,
+  eventTableRange,
   hasEventLevelFilter,
   hasVisitPageFilter,
   LEGACY_TAB_SQL,
   sessionCountsAsVisit,
+  sessionIndexedEventFrom,
   sessionVisitCtes,
   VISIT_EVENT_PREDICATE,
   visitEventPredicate,
+  visitOverlapsPeriod,
 } from './dashboard-opt.ts';
 import {
   cachedDashboardJson,
@@ -118,6 +125,67 @@ describe('event vs session breakdown plans', () => {
     assert.match(LEGACY_TAB_SQL, /visitor_id=session_id/);
     assert.match(LEGACY_TAB_SQL, /last_pageview_at-started_at>\?/);
     assert.match(LEGACY_TAB_SQL, /LIMIT 1/);
+  });
+
+  it('reads candidate events from session start via the session_id index, not from epoch or period start', () => {
+    assert.equal(eventScanWhere('session-history'), 't.ts<=? AND t.ts>=c.started_at');
+    assert.equal(eventScanBindCount('session-history'), 1);
+    assert.equal(eventScanWhere('period'), 't.ts<=? AND t.ts>=?');
+    assert.equal(eventScanWhere('unbounded'), 't.ts<=?');
+    const join = sessionIndexedEventFrom('events_202612');
+    assert.match(join, /INDEXED BY idx_ev202612_session/);
+    assert.match(join, /t\.session_id=c\.session_id/);
+    assert.match(CANDIDATE_LOOKBACK_SQL, /MIN\(started_at\)/);
+    assert.doesNotMatch(CANDIDATE_LOOKBACK_SQL, /events_/);
+    const periodStart = Date.parse('2026-12-23T00:00:00Z');
+    const stop = Date.parse('2026-12-24T00:00:00Z');
+    const now = Date.parse('2026-12-23T16:00:00Z');
+    const started = Date.parse('2026-12-22T23:10:00Z');
+    const history = eventTableRange('session-history', { periodStart, stop, now, minStartedAt: started });
+    assert.deepEqual(history, { start: started, end: now + 1 });
+    assert.ok(history && history.start > 0);
+    assert.deepEqual(
+      eventTableRange('unbounded', { periodStart, stop, now, minStartedAt: started }),
+      { start: 0, end: stop },
+    );
+    assert.equal(eventTableRange('session-history', { periodStart, stop, now, minStartedAt: null }), null);
+  });
+
+  it('keeps first/last, pageviews, and entry for a session that crosses the period start', () => {
+    const periodStart = 1_000;
+    const periodEnd = 2_000;
+    const firstBucketEnd = 1_300;
+    const events = [
+      { ts: 800, id: 1, event: 'pageview', path: '/home', verdict: 'clean' },
+      { ts: 1_100, id: 2, event: 'page_leave', path: '/home', verdict: 'clean' },
+      { ts: 1_500, id: 3, event: 'pageview', path: '/pricing', verdict: 'clean' },
+    ];
+    const visit = assembleVisit(events);
+    assert.deepEqual(visit, { first: 800, last: 1_500, pv: 2, entry: '/home', exit: '/pricing' });
+    assert.equal(visitOverlapsPeriod(visit!.first, visit!.last, periodStart, periodEnd), true);
+    assert.equal(visitOverlapsPeriod(visit!.first, visit!.last, periodStart, firstBucketEnd), true);
+
+    const clipped = assembleVisit(events.filter((e) => e.ts >= periodStart));
+    assert.equal(clipped!.first, 1_500);
+    assert.equal(clipped!.pv, 1);
+    assert.equal(clipped!.entry, '/pricing');
+    assert.equal(visitOverlapsPeriod(clipped!.first, clipped!.last, periodStart, firstBucketEnd), false);
+  });
+
+  it('counts a visit with only engagement inside the period when ordinary events sit on both sides', () => {
+    const periodStart = 1_000;
+    const periodEnd = 2_000;
+    const events = [
+      { ts: 100, id: 1, event: 'pageview', path: '/a', verdict: 'clean' },
+      { ts: 1_500, id: 2, event: 'page_leave', path: '/a', verdict: 'clean' },
+      { ts: 3_000, id: 3, event: 'pageview', path: '/b', verdict: 'clean' },
+    ];
+    const visit = assembleVisit(events);
+    assert.equal(visit!.first, 100);
+    assert.equal(visit!.last, 3_000);
+    assert.equal(visit!.entry, '/a');
+    assert.equal(visitOverlapsPeriod(visit!.first, visit!.last, periodStart, periodEnd), true);
+    assert.equal(assembleVisit(events.filter((e) => e.ts >= periodStart && e.ts < periodEnd)), null);
   });
 });
 

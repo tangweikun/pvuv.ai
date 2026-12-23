@@ -65,6 +65,87 @@ export function canBreakdownFromSessions(dim: string, filters: { dim: string }[]
 }
 
 /**
+ * How far back to read events for candidate sessions.
+ * - unbounded: leftover tab reconstruction (all months through the period)
+ * - session-history: this session's start via idx_ev*_session (not epoch)
+ * - period: in-period events only (no visit reconstruction)
+ */
+export type EventScanWindow = 'unbounded' | 'session-history' | 'period';
+
+export function eventScanWhere(window: EventScanWindow): string {
+  if (window === 'unbounded') return 't.ts<=?';
+  if (window === 'session-history') return 't.ts<=? AND t.ts>=c.started_at';
+  return 't.ts<=? AND t.ts>=?';
+}
+
+export function eventScanBindCount(window: EventScanWindow): number {
+  return window === 'period' ? 2 : 1;
+}
+
+/** Months to UNION for a scan. session-history starts at MIN(candidates.started_at), not 0. */
+export function eventTableRange(
+  window: EventScanWindow,
+  args: { periodStart: number; stop: number; now: number; minStartedAt: number | null },
+): { start: number; end: number } | null {
+  if (window === 'unbounded') return { start: 0, end: args.stop };
+  if (window === 'period') return { start: args.periodStart, end: args.stop };
+  if (args.minStartedAt == null) return null;
+  return { start: args.minStartedAt, end: args.now + 1 };
+}
+
+export const CANDIDATE_LOOKBACK_SQL =
+  'SELECT MIN(started_at) AS lo FROM sessions WHERE site_id=? AND last_active_at>=? AND started_at<?';
+
+export function sessionIndexedEventFrom(table: string): string {
+  return `FROM candidates c CROSS JOIN ${table} t INDEXED BY idx_ev${table.slice(7)}_session
+       ON t.session_id=c.session_id AND t.site_id=c.site_id`;
+}
+
+export interface VisitEvent {
+  ts: number;
+  id?: number;
+  event: string;
+  verdict: string;
+  path?: string;
+}
+
+/** Assemble one regular (non-tab) visit the way `normal`/`assembled` do. */
+export function assembleVisit(events: VisitEvent[]): {
+  first: number; last: number; pv: number; entry: string | null; exit: string | null;
+} | null {
+  const ordinary = events.filter((e) => eventCountsAsVisit(e.event, e.verdict));
+  if (!ordinary.length) return null;
+  let first = Infinity;
+  let last = -Infinity;
+  let pv = 0;
+  let entry: string | null = null;
+  let exit: string | null = null;
+  let entryKey = '';
+  let exitKey = '';
+  for (const e of ordinary) {
+    if (e.ts < first) first = e.ts;
+    if (e.ts > last) last = e.ts;
+    if (e.event !== 'pageview') continue;
+    pv += 1;
+    const key = `${String(e.ts).padStart(16, '0')}${String(e.id ?? 0).padStart(16, '0')}`;
+    if (!entry || key < entryKey) {
+      entryKey = key;
+      entry = e.path ?? null;
+    }
+    if (!exit || key > exitKey) {
+      exitKey = key;
+      exit = e.path ?? null;
+    }
+  }
+  return { first, last, pv, entry, exit };
+}
+
+/** Same overlap as `visits.first < bucket.end AND visits.last >= bucket.start`. */
+export function visitOverlapsPeriod(first: number, last: number, start: number, end: number): boolean {
+  return first < end && last >= start;
+}
+
+/**
  * Visits from already-materialized `raw`, matching `normal`/`assembled` without
  * tab splitting. Bounce/duration still come from the sessions row.
  * `visitWhere` uses the pageview-based `entry` / `exit` aliases, same as the

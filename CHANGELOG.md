@@ -17,12 +17,15 @@ breaking changes, always with a D1 migration and upgrade notes in
 - 45-second server-side cache for overview / timeseries / breakdown, keyed by
   site and query string after auth. Realtime stays live. Failed responses are
   not cached.
-- Sites without leftover tab-scoped sessions skip the cross-month event scan
+- Sites without leftover tab-scoped sessions skip the epoch-wide event scan
   and visit reconstruction; source / country / device breakdowns without an
   event-level filter read visit metrics from `sessions`. Visits still follow
   the old `normal` CTE: any non-engagement, non-identify, non-bot event
   (including `form_start` with no pageview). Session `verdict` is not the
-  visit test. `entry_page` / `exit_page` stay first/last pageview.
+  visit test. `entry_page` / `exit_page` stay first/last pageview. Candidate
+  sessions still load ordinary events from their own `started_at` (session_id
+  index), so a visit that crosses the period start keeps its original bucket,
+  pageview count, and entry page.
 - Migration `0023_sessions_last_active_index.sql` adds
   `sessions(site_id, last_active_at)` so period windows do not scan a site's
   full session history. Apply with `npm run db:migrate:remote` when you are

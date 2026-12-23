@@ -2,7 +2,10 @@ import { SESSION_IDLE_MS } from '../../../shared/ids';
 import { RESERVED_EVENTS_SQL } from '../../../shared/events';
 import { addDays, dayStr, localMidnightUtc, localYMD, tzOffsetMs, weekdayMon0 } from '../../../shared/tz';
 import { type Period, type Filter, eventTables, ApiError } from './queries';
-import { canBreakdownFromSessions, LEGACY_TAB_SQL, sessionVisitCtes, visitEventPredicate } from './dashboard-opt';
+import {
+  CANDIDATE_LOOKBACK_SQL, canBreakdownFromSessions, eventScanWhere, eventTableRange, LEGACY_TAB_SQL,
+  sessionIndexedEventFrom, sessionVisitCtes, visitEventPredicate, type EventScanWindow,
+} from './dashboard-opt';
 
 export interface ReportBucket {
   start: number;
@@ -179,18 +182,33 @@ function legacyTabCtes(visitFilters: string[]): string {
     )`;
 }
 
+async function minCandidateStartedAt(
+  db: D1Database, siteId: string, startTs: number, stop: number,
+): Promise<number | null> {
+  const row = await db.prepare(CANDIDATE_LOOKBACK_SQL).bind(siteId, startTs, stop).first<{ lo: number | null }>();
+  return row?.lo ?? null;
+}
+
 // Keep reconstructing visits from ordinary events before filtering for a page
 // or a goal. A hidden event still determines the visit's duration and bounce.
-// Sites with no leftover tab-scoped sessions skip that scan: visits come from
-// the sessions row, and events are limited to the requested period.
+// Sites without leftover tab sessions skip the epoch-wide scan: events are
+// still loaded for each candidate from that session's start (session_id index),
+// so first/last, pageviews, and entry/exit match the old visit.
 export async function reportInput(db: D1Database, siteId: string, period: Period, filters: Filter[], reconstruct = true) {
   const stop = Math.min(period.endTs, period.now + 1);
   if (stop <= period.startTs) return null;
   const needVisits = reconstruct || filters.some(f => f.dim === 'entry_page' || f.dim === 'exit_page');
   const splitTabs = needVisits && await siteNeedsTabReconstruction(db, siteId);
+  const scan: EventScanWindow = splitTabs ? 'unbounded' : needVisits ? 'session-history' : 'period';
+  const minStartedAt = scan === 'session-history'
+    ? await minCandidateStartedAt(db, siteId, period.startTs, stop) : null;
+  const range = eventTableRange(scan, {
+    periodStart: period.startTs, stop, now: period.now, minStartedAt,
+  });
+  if (!range) return null;
   const vv: unknown[] = [];
   const visitFilters = clauses(filters, visitPageDimensions, vv);
-  const tables = await eventTables(db, splitTabs ? 0 : period.startTs, stop);
+  const tables = await eventTables(db, range.start, range.end);
   if (!tables.length) return null;
   const sv: unknown[] = [], ev: unknown[] = [];
   const sessionFilters = clauses(filters, sessionDimensions, sv);
@@ -199,13 +217,14 @@ export async function reportInput(db: D1Database, siteId: string, period: Period
   const goals = filters.filter(f => f.dim === 'goal');
   const goalBinds: unknown[] = [];
   const goalFilters = clauses(goals, {goal: 'e.event'}, goalBinds);
+  const where = eventScanWhere(scan);
+  const tableBinds = scan === 'period' ? [period.now, period.startTs] : [period.now];
   const base = tables.map(table => `
     SELECT t.id,t.site_id,t.visitor_id,t.session_id,t.ts,t.event,t.path,t.hostname,t.duration_ms,t.scroll_depth,
            t.verdict,t.browser,t.os,t.region,t.city,t.utm_source,t.utm_term,t.utm_content,
            t.ft_source,t.ft_medium,t.ft_campaign,t.revenue_usd,t.revenue,t.currency
-    FROM candidates c CROSS JOIN ${table} t INDEXED BY idx_ev${table.slice(7)}_session
-       ON t.session_id=c.session_id AND t.site_id=c.site_id
-    WHERE t.ts<=? ${splitTabs ? '' : 'AND t.ts>=?'}`).join(' UNION ALL ');
+    ${sessionIndexedEventFrom(table)}
+    WHERE ${where}`).join(' UNION ALL ');
   const visitSql = !needVisits ? ''
     : splitTabs ? legacyTabCtes(visitFilters)
     : sessionVisitCtes(visitFilters.join(' AND '));
@@ -222,7 +241,7 @@ export async function reportInput(db: D1Database, siteId: string, period: Period
     ), matching AS MATERIALIZED (
       SELECT e.* FROM eligible e ${goalFilters.length ? 'WHERE '+conversion+' AND '+goalFilters.join(' AND ') : ''}
     )`;
-  return {sql, args: [siteId,period.startTs,stop,...sv,...tables.flatMap(()=>splitTabs ? [period.now] : [period.now,period.startTs]),
+  return {sql, args: [siteId,period.startTs,stop,...sv,...tables.flatMap(() => tableBinds),
     ...vv,period.startTs,stop,...ev,...goalBinds],
     matchingVisit: pvRequired || goals.length > 0, hasGoal: goals.length > 0};
 }
@@ -359,31 +378,41 @@ function mapBreakdownRows(
 /**
  * Source/country/device (and the other session-keyed dims) without an event
  * filter: pageviews/visitors still come from period events so the counts stay
- * period-clipped, but bounce and duration are read from sessions. A visit is
- * a candidate that has at least one ordinary non-bot event in `eligible`
- * (same cut as `normal`), including form_start with no pageview.
+ * period-clipped. Visit span, bounce and duration use each candidate's
+ * ordinary events from session start (session_id index), same as overview.
  */
 async function sessionDimensionBreakdown(
   db: D1Database, siteId: string, dim: string, period: Period, limit: number, filters: Filter[],
 ) {
   const stop = Math.min(period.endTs, period.now + 1);
   if (stop <= period.startTs) return [];
-  const tables = await eventTables(db, period.startTs, stop);
+  const minStartedAt = await minCandidateStartedAt(db, siteId, period.startTs, stop);
+  const range = eventTableRange('session-history', {
+    periodStart: period.startTs, stop, now: period.now, minStartedAt,
+  });
+  if (!range) return [];
+  const tables = await eventTables(db, range.start, range.end);
   if (!tables.length) return [];
   const sv: unknown[] = [];
   const sessionFilters = clauses(filters, sessionDimensions, sv);
   const key = groupedDimensions[dim];
-  const hasOrdinaryVisit = 'EXISTS (SELECT 1 FROM eligible e WHERE e.session_id=c.session_id)';
+  const inVisit = 'EXISTS (SELECT 1 FROM visit_sessions v WHERE v.session_id=c.session_id)';
   const base = tables.map(table => `
     SELECT t.visitor_id,t.session_id,t.ts,t.event,t.verdict,t.revenue,t.revenue_usd,t.currency
-    FROM candidates c CROSS JOIN ${table} t INDEXED BY idx_ev${table.slice(7)}_session
-       ON t.session_id=c.session_id AND t.site_id=c.site_id
-    WHERE t.ts>=? AND t.ts<? AND ${visitEventPredicate('t')}`).join(' UNION ALL ');
+    ${sessionIndexedEventFrom(table)}
+    WHERE ${eventScanWhere('session-history')} AND ${visitEventPredicate('t')}`).join(' UNION ALL ');
   const result = await db.prepare(`
     WITH candidates AS MATERIALIZED (
       SELECT * FROM sessions WHERE site_id=? AND last_active_at>=? AND started_at<?
         ${sessionFilters.length ? ' AND '+sessionFilters.join(' AND ') : ''}
-    ), eligible AS MATERIALIZED (${base}),
+    ), history AS MATERIALIZED (${base}),
+    eligible AS MATERIALIZED (
+      SELECT * FROM history e WHERE e.ts>=? AND e.ts<?
+    ), visit_sessions AS (
+      SELECT session_id FROM history e
+      GROUP BY session_id
+      HAVING MIN(e.ts)<? AND MAX(e.ts)>=?
+    ),
     base AS (
       SELECT ${key} AS key,e.* FROM eligible e JOIN candidates c USING(session_id)
     ), denominator AS (
@@ -405,7 +434,7 @@ async function sessionDimensionBreakdown(
     ), visits_by_key AS (
       SELECT ${key} AS key,COUNT(*) AS visits,COUNT(DISTINCT c.visitor_id) AS uv
       FROM candidates c
-      WHERE ${hasOrdinaryVisit}
+      WHERE ${inVisit}
       GROUP BY ${key}
     ), pvuv_by_key AS (
       SELECT ${key} AS key,COUNT(*) AS bounce_sessions,
@@ -413,7 +442,7 @@ async function sessionDimensionBreakdown(
         ROUND(AVG(CASE WHEN c.last_pageview_at IS NOT NULL THEN c.last_pageview_at-c.started_at END)/1000.0) AS visit_duration
       FROM candidates c
       WHERE c.started_at<? AND c.started_at>=?
-        AND ${hasOrdinaryVisit}
+        AND ${inVisit}
       GROUP BY ${key}
     )
     SELECT e.*, d.n AS denominator,g.n AS group_denominator,
@@ -424,7 +453,8 @@ async function sessionDimensionBreakdown(
     ORDER BY e.uv DESC, e.pv DESC,e.key LIMIT ?
   `).bind(
     siteId, period.startTs, stop, ...sv,
-    ...tables.flatMap(() => [period.startTs, stop]),
+    ...tables.flatMap(() => [period.now]),
+    period.startTs, stop, stop, period.startTs,
     stop, period.startTs, limit,
   ).all<BreakdownRaw>();
   return mapBreakdownRows(dim, result.results, false);
