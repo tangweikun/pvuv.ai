@@ -146,6 +146,14 @@ export function visitOverlapsPeriod(first: number, last: number, start: number, 
 }
 
 /**
+ * `raw` has no visit_no; the fast path always emits 0 AS visit_no on visits.
+ * Do not read e.visit_no from raw — SQLite rejects that alias in WHERE.
+ */
+export function visitNoExpr(splitTabs: boolean, eventAlias = 'e'): string {
+  return splitTabs ? `${eventAlias}.visit_no` : '0';
+}
+
+/**
  * Visits from already-materialized `raw`, matching `normal`/`assembled` without
  * tab splitting. Bounce/duration still come from the sessions row.
  * `visitWhere` uses the pageview-based `entry` / `exit` aliases, same as the

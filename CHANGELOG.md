@@ -25,7 +25,8 @@ breaking changes, always with a D1 migration and upgrade notes in
   visit test. `entry_page` / `exit_page` stay first/last pageview. Candidate
   sessions still load ordinary events from their own `started_at` (session_id
   index), so a visit that crosses the period start keeps its original bucket,
-  pageview count, and entry page.
+  pageview count, and entry page. Fast-path `entry_page` / `exit_page` filters
+  compare `visit_no` to 0 instead of `raw.visit_no`, which does not exist.
 - Migration `0023_sessions_last_active_index.sql` adds
   `sessions(site_id, last_active_at)` so period windows do not scan a site's
   full session history. Apply with `npm run db:migrate:remote` when you are

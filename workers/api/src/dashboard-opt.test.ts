@@ -16,6 +16,7 @@ import {
   sessionVisitCtes,
   VISIT_EVENT_PREDICATE,
   visitEventPredicate,
+  visitNoExpr,
   visitOverlapsPeriod,
 } from './dashboard-opt.ts';
 import {
@@ -119,6 +120,11 @@ describe('event vs session breakdown plans', () => {
     assert.doesNotMatch(sql, /FROM candidates\s+WHERE/);
     assert.doesNotMatch(sql, /entry_page IN/);
     assert.doesNotMatch(sql, /exit_page IN/);
+  });
+
+  it('does not read visit_no from raw when tabs are not split', () => {
+    assert.equal(visitNoExpr(false, 'e'), '0');
+    assert.equal(visitNoExpr(true, 'e'), 'e.visit_no');
   });
 
   it('uses the tab-duration partial index predicate', () => {

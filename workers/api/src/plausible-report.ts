@@ -4,7 +4,7 @@ import { addDays, dayStr, localMidnightUtc, localYMD, tzOffsetMs, weekdayMon0 } 
 import { type Period, type Filter, eventTables, ApiError } from './queries';
 import {
   CANDIDATE_LOOKBACK_SQL, canBreakdownFromSessions, eventScanWhere, eventTableRange, LEGACY_TAB_SQL,
-  sessionIndexedEventFrom, sessionVisitCtes, visitEventPredicate, type EventScanWindow,
+  sessionIndexedEventFrom, sessionVisitCtes, visitEventPredicate, visitNoExpr, type EventScanWindow,
 } from './dashboard-opt';
 
 export interface ReportBucket {
@@ -237,7 +237,7 @@ export async function reportInput(db: D1Database, siteId: string, period: Period
       SELECT e.${splitTabs ? '*' : '*, 0 AS visit_no'} FROM ${splitTabs ? 'numbered' : 'raw'} e WHERE e.ts>=? AND e.ts<?
         ${splitTabs ? '' : `AND ${visitEventPredicate('e')}`}
         ${eventFilters.length ? ' AND '+eventFilters.join(' AND ') : ''}
-        ${visitFilters.length ? ' AND EXISTS(SELECT 1 FROM visits v WHERE v.session_id=e.session_id AND v.visit_no=e.visit_no)' : ''}
+        ${visitFilters.length ? ` AND EXISTS(SELECT 1 FROM visits v WHERE v.session_id=e.session_id AND v.visit_no=${visitNoExpr(splitTabs, 'e')})` : ''}
     ), matching AS MATERIALIZED (
       SELECT e.* FROM eligible e ${goalFilters.length ? 'WHERE '+conversion+' AND '+goalFilters.join(' AND ') : ''}
     )`;

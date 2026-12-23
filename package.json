@@ -29,7 +29,7 @@
     "db:migrate:local": "wrangler d1 migrations apply pvuv-db --local",
     "db:migrate:remote": "wrangler d1 migrations apply pvuv-db --remote",
     "typecheck": "tsc --noEmit && tsc -p sdk --noEmit && tsc -p frontend --noEmit",
-    "test": "node --experimental-strip-types --experimental-default-type=module --test workers/api/src/dashboard-opt.test.ts",
+    "test": "node --experimental-strip-types --experimental-default-type=module --import ./scripts/ts-test-loader.mjs --test workers/api/src/*.test.ts",
     "dev:proxy": "wrangler dev -c workers/proxy/wrangler.toml",
     "deploy:proxy": "wrangler deploy -c workers/proxy/wrangler.toml",
     "setup": "node scripts/setup.mjs",
