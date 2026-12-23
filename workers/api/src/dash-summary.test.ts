@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   bucketLeadingPartials, chunkRefreshRanges, completeHours, HISTORY_HOURS, HOUR_MS,
-  hourBuckets, localHourStart, MAX_HOURS_PER_RUN, MAX_HOURS_PER_WINDOW,
+  historyFromTs, hourBuckets, localHourStart, MAX_HOURS_PER_RUN, MAX_HOURS_PER_WINDOW,
   partialHours, pickRebuildHours,
 } from './dash-summary.ts';
 import { reportBuckets } from './plausible-report.ts';
@@ -53,6 +53,18 @@ describe('dash-summary hour alignment', () => {
     assert.ok(second.length <= MAX_HOURS_PER_RUN);
     assert.equal(MAX_HOURS_PER_WINDOW, 1);
     assert.equal(bucketLeadingPartials(Date.UTC(2026, 11, 23, 0, 0, 0), now, 'UTC').length, 0);
+  });
+
+  it('history window includes the 30d cube start late in the day', () => {
+    const now = Date.UTC(2026, 11, 23, 23, 5, 0);
+    const p30 = parsePeriod('30d', 'UTC', now);
+    assert.ok(historyFromTs(now, 'UTC') <= p30.startTs);
+    assert.equal(HISTORY_HOURS, 31 * 24);
+    const filled = new Set(
+      hourBuckets(p30.startTs + HOUR_MS, now + 1, 'UTC').map((h) => h.hour_ts),
+    );
+    const pick = pickRebuildHours(now, 'UTC', filled);
+    assert.ok(pick.includes(p30.startTs));
   });
 
   it('walks a DST spring-forward without duplicating hour_ts', () => {

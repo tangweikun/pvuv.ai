@@ -16,7 +16,7 @@ import {
   DASH_DIM_HOUR_DELETE_SQL, DASH_DIM_UV_DELETE_SQL,
   DASH_DIM_UV_LOOKUP_SQL, DASH_SESS_MIN_SQL, DASH_SITE_HOUR_RANGE_SQL, DASH_UV_DAY_FROM_HOUR_SQL,
   DASH_VISIT_SPAN_SQL, HOUR_MS, localHourStart, metricsFromSummary, pickRebuildHours,
-  refreshSiteDashSummary, summaryCoverageOk, visitKeyExpr,
+  qualityFromSummary, refreshSiteDashSummary, summaryCoverageOk, visitKeyExpr,
 } from './dash-summary.ts';
 
 async function refreshUntilCovered(d1: D1Database, now = NOW) {
@@ -849,6 +849,18 @@ describe('generated report SQL on node:sqlite', () => {
   it('matches 4689980 24h alert PV from yesterday rollup plus today', async () => {
     const sqlite = seed();
     sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    const morning = Date.UTC(2026, 11, 22, 10, 0, 0);
+    sqlite.prepare(`
+      INSERT INTO sessions (
+        session_id, site_id, visitor_id, entry_page, exit_page, pageviews, is_bounce,
+        source, channel, started_at, last_active_at, last_pageview_at, verdict
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'clean')
+    `).run('s-y-am', SITE, 'v-y-am', '/', '/', 1, 1, 'google', 'organic', morning, morning, morning);
+    sqlite.prepare(`
+      INSERT INTO events_202612 (
+        site_id, visitor_id, session_id, ts, event, path, hostname, duration_ms, verdict
+      ) VALUES (?, ?, ?, ?, 'pageview', '/', 'ex.com', NULL, 'clean')
+    `).run(SITE, 'v-y-am', 's-y-am', morning);
     const d1 = sqliteD1(sqlite);
     await refreshUntilCovered(d1, Date.UTC(2026, 11, 22, 23, 55, 0));
     await refreshUntilCovered(d1);
@@ -860,10 +872,17 @@ describe('generated report SQL on node:sqlite', () => {
     const want = await deployedQueries.alerts(d1, SITE, p24);
     const got = await alerts(d1, SITE, p24);
     assert.equal(got.pv, want.pv);
-    const q = await quality(d1, SITE, p24);
+    const qWant = await deployedQueries.quality(d1, SITE, p24);
+    const qGot = await quality(d1, SITE, p24);
+    assert.equal(qGot.totals.clean, qWant.totals.clean);
+    assert.equal(qGot.totals.bot, qWant.totals.bot);
     assert.equal(
-      q.totals.clean + q.totals.suspect + q.totals.bot + q.totals.crawler,
-      got.pv,
+      qGot.totals.clean + qGot.totals.suspect + qGot.totals.bot + qGot.totals.crawler,
+      qWant.totals.clean + qWant.totals.suspect + qWant.totals.bot + qWant.totals.crawler,
+    );
+    assert.ok(
+      qGot.totals.clean + qGot.totals.suspect + qGot.totals.bot + qGot.totals.crawler
+        < got.pv,
     );
   });
 
@@ -881,10 +900,79 @@ describe('generated report SQL on node:sqlite', () => {
     const p24 = parsePeriod('24h', 'UTC', midnight);
     const a24 = await alerts(d1, SITE, p24);
     const q24 = await quality(d1, SITE, p24);
-    assert.equal(
-      q24.totals.clean + q24.totals.suspect + q24.totals.bot + q24.totals.crawler,
-      a24.pv,
-    );
+    const qWant = await deployedQueries.quality(d1, SITE, p24);
+    assert.ok(await alertStatsFromSummary(d1, SITE, p24));
+    assert.equal(q24.totals.clean, qWant.totals.clean);
+    assert.equal(q24.totals.bot, qWant.totals.bot);
+    assert.equal(typeof a24.pv, 'number');
+  });
+
+  it('does not treat one hour row as coverage for yesterday, 7d, or old custom ranges', async () => {
+    const sqlite = seed();
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    sqlite.exec(`
+      INSERT INTO dash_site_hour (site_id, hour_ts, pageviews, events, conversions, revenue_events,
+        clean, suspect, bot, crawler, visits, single_page, bounce_n, bounce_sum, duration_n, visitors,
+        converted_visitors, engage_n, updated_at)
+      VALUES ('${SITE}', ${NOW}, 9, 9, 0, 0, 9, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 0, ${NOW});
+    `);
+    const d1 = sqliteD1(sqlite);
+    const y = parsePeriod('yesterday', 'UTC', NOW);
+    const p7 = parsePeriod('7d', 'UTC', NOW);
+    const p30 = parsePeriod('30d', 'UTC', NOW);
+    assert.equal(await alertStatsFromSummary(d1, SITE, y), null);
+    assert.equal(await alertStatsFromSummary(d1, SITE, p7), null);
+    assert.equal(await alertStatsFromSummary(d1, SITE, p30), null);
+    assert.equal(await qualityFromSummary(d1, SITE, y), null);
+    const old: Period = {
+      start: '2026-11-01', end: '2026-11-02',
+      startTs: Date.UTC(2026, 10, 1), endTs: Date.UTC(2026, 10, 3),
+      tz: 'UTC', now: NOW,
+    };
+    assert.equal(await qualityFromSummary(d1, SITE, old), null);
+    assert.equal(await alertStatsFromSummary(d1, SITE, old), null);
+  });
+
+  it('serves yesterday from the today cube at 00:03 without grain scans', async () => {
+    const sqlite = seed();
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    const d1 = sqliteD1(sqlite);
+    await refreshUntilCovered(d1, Date.UTC(2026, 11, 23, 16, 5, 0));
+    const todayCube = sqlite.prepare(
+      'SELECT pageviews, start_ts FROM dash_period WHERE site_id=? AND kind=?',
+    ).get(SITE, 'today') as { pageviews: number; start_ts: number };
+    const yestCube = sqlite.prepare(
+      'SELECT pageviews, start_ts FROM dash_period WHERE site_id=? AND kind=?',
+    ).get(SITE, 'yesterday') as { pageviews: number; start_ts: number } | undefined;
+    const midnight = Date.UTC(2026, 11, 24, 0, 3, 0);
+    const y = parsePeriod('yesterday', 'UTC', midnight);
+    assert.equal(todayCube.start_ts, y.startTs);
+    assert.equal(await summaryCoverageOk(d1, SITE, y), true);
+    const rows = await reportMetrics(d1, SITE, y, reportBuckets(y, 'total'), []);
+    assert.equal(rows[0]?.pageviews, todayCube.pageviews);
+    if (yestCube) assert.notEqual(rows[0]?.pageviews, yestCube.pageviews);
+    const p7 = parsePeriod('7d', 'UTC', midnight);
+    sqlite.exec(`
+      INSERT OR REPLACE INTO dash_period (site_id, kind, start_ts, end_ts, pageviews, events, conversions,
+        revenue_events, clean, suspect, bot, crawler, visits, single_page, bounce_n, bounce_sum,
+        duration_n, visitors, converted_visitors, engage_n, updated_at)
+      VALUES ('${SITE}', '7d', ${Date.UTC(2026, 11, 16)}, ${T0}, ${todayCube.pageviews}, 1, 0,
+        0, 1, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 0, ${NOW});
+    `);
+    assert.equal(await summaryCoverageOk(d1, SITE, p7), true);
+    const seven = await metricsFromSummary(d1, SITE, p7, reportBuckets(p7, 'total'));
+    assert.equal(seven?.[0]?.pageviews, todayCube.pageviews);
+    const p30 = parsePeriod('30d', 'UTC', midnight);
+    sqlite.exec(`
+      INSERT OR REPLACE INTO dash_period (site_id, kind, start_ts, end_ts, pageviews, events, conversions,
+        revenue_events, clean, suspect, bot, crawler, visits, single_page, bounce_n, bounce_sum,
+        duration_n, visitors, converted_visitors, engage_n, updated_at)
+      VALUES ('${SITE}', '30d', ${Date.UTC(2026, 10, 23)}, ${T0}, ${todayCube.pageviews}, 1, 0,
+        0, 1, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 0, ${NOW});
+    `);
+    assert.equal(await summaryCoverageOk(d1, SITE, p30), true);
+    const thirty = await metricsFromSummary(d1, SITE, p30, reportBuckets(p30, 'total'));
+    assert.equal(thirty?.[0]?.pageviews, todayCube.pageviews);
   });
 });
 

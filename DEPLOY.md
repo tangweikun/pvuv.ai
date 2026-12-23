@@ -202,22 +202,28 @@ live event scans. After 0024, the first hourly cron restages the current local
 day (up to 24 hours, each hour its own D1 transaction) so `period=today` can
 leave live event scans after `:05`. Between `00:00` and `00:04` UTC, today
 has no closed hour yet and still uses the live path (minutes of data). Older
-hours fill up to 22 per later run (`period=24h` needs the 25h window; 7d/30d
-need history hours before those cubes exist). Closed hours remain readable
+hours fill up to 22 per later run (`period=24h` needs the 25h window; 7d
+needs history hours before that cube exists; 30d history starts at
+today-30d 00:00 so it is up to 31×24 hours). Closed hours remain readable
 between `:00` and `:05`. Rows older than 40 days are deleted; visitor-hour
 grains keep 25 hours. Numbers can lag until the next `:05` cron (up to
-~65 minutes). Unfiltered quality reads `dash_site_day` and `dash_flag_hour`.
-Unfiltered alerts read `dash_period` for calendar presets (7d/30d UV is
-the sum of daily all-verdict visitors, matching 4689980 `siteAggHybrid`)
-or a SUM of at most ~30 `dash_site_day` rows. 24h alert PV/UV is
-yesterday's full local day plus today; bounce and top source use the
-rolling 24h hour window. Cron pre-aggregates all-verdict `visitors_all`,
-`sessions_all`, `single_page_all`, and per-source counts from
-`sessions.started_at`, including bots. Alerts/quality stay on dash_* at
-`00:00`–`00:04` when any hour row exists. Dashboard alert reads do not
-scan `sessions` or per-visitor UV grains. 7d/30d quality no longer scans
-raw pageviews once those hours exist. 24h cubes remain readable between
-`:00` and `:05`. Do not enable D1 paid add-ons for this.
+~65 minutes). Unfiltered quality reads `dash_site_day` (calendar) or
+`dash_site_hour` (rolling 24h) and `dash_flag_hour`. Unfiltered alerts read
+`dash_period` for calendar presets (7d/30d UV is the sum of daily
+all-verdict visitors, matching 4689980 `siteAggHybrid`) or a SUM of at
+most ~30 `dash_site_day` rows. 24h alert PV/UV is yesterday's full local
+day plus today; 24h quality is the rolling `[startTs, endTs)` window;
+bounce and top source use the rolling 24h hour window. Cron pre-aggregates
+all-verdict `visitors_all`, `sessions_all`, `single_page_all`, and
+per-source counts from `sessions.started_at`, including bots. Today
+alerts/quality stay on dash_* at `00:00`–`00:04` only if yesterday's last
+hour exists; uncovered yesterday/7d/30d and custom ranges older than
+retention fall back to live/hybrid, not zeros. Yesterday/7d/30d cubes stay
+readable across midnight from the previous window until rebuilt. Dashboard
+alert reads do not scan `sessions` or per-visitor UV grains. 7d/30d
+quality no longer scans raw pageviews once those hours exist. 24h cubes
+remain readable between `:00` and `:05`. Do not enable D1 paid add-ons for
+this.
 
 ### D1 read replication (dashboard reads)
 

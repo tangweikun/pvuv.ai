@@ -9,9 +9,11 @@
  * kind+'*' then swap in one transaction. Calendar cards read dash_period /
  * dash_period_dim / dash_site_day / dash_site_hour, not visitor-hour grains.
  * 00:00–00:04 UTC today falls back to live for overview (small). Unfiltered
- * alerts/quality stay on dash_* when any hour row exists. 7d/30d alert UV is
- * SUM of daily visitors_all (4689980 hybrid). 24h alert PV/UV is yesterday's
- * local day plus today, with bounce from the rolling 24h hour window.
+ * alerts stay on dash_* for today in those minutes when yesterday's last hour
+ * exists; uncovered yesterday/7d/30d/custom fall back to the 4689980 path.
+ * 7d/30d alert UV is SUM of daily visitors_all (4689980 hybrid). 24h alert
+ * PV/UV is yesterday's local day plus today; 24h quality is the rolling
+ * [startTs, endTs) hour window. Bounce / top source stay on rolling 24h.
  */
 
 import { monthSuffix, eventsTableName, RESERVED_EVENTS_SQL } from '../../../shared/events';
@@ -25,8 +27,17 @@ import type { ReportBucket, ReportRow } from './plausible-report';
 export const HOUR_MS = 3_600_000;
 /** Hot window that must be filled before period=today / 24h can leave live scans. */
 export const COVER_HOURS = 25;
-/** Calendar history for 7d/30d cubes (local days, excluding hours already in COVER). */
-export const HISTORY_HOURS = 30 * 24;
+/** Calendar history for 7d/30d cubes (local days, excluding hours already in COVER).
+ *  Preset 30d starts at today-30d 00:00, which is up to 31*24-1 hours before a
+ *  late-day `now`, so 30*24 is too short to ever include that window start. */
+export const HISTORY_HOURS = 31 * 24;
+
+/** Inclusive start of the 30d cube window (today-30d local midnight). */
+export function historyFromTs(now: number, tz: string): number {
+  const today = localYMD(now, tz);
+  const start = addDays(today.y, today.m0, today.d, -30);
+  return localDaySpan(tz, start.y, start.m0, start.d).startTs;
+}
 /** Closed hours of the current local day, plus previous+current, in one run. */
 export const MAX_HOURS_PER_RUN = 24;
 /** History/hot-window hours after today is filled. Same cap as today: each
@@ -252,7 +263,7 @@ export function pickRebuildHours(now: number, tz: string, present: Set<number> |
       : olderHot.slice(-MAX_OLDER_HOURS_PER_RUN);
     return [...new Set([...must, ...extra])].sort((a, b) => a - b);
   }
-  const histFrom = localHourStart(now - HISTORY_HOURS * HOUR_MS, tz);
+  const histFrom = localHourStart(historyFromTs(now, tz), tz);
   const hist = walkHours(histFrom, window[0]! - 1, tz).filter((x) => !isFilled(x, now, tz, present));
   const extra = hist.slice(-(MAX_HOURS_PER_RUN - must.length));
   return [...new Set([...must, ...extra])].sort((a, b) => a - b);
@@ -849,13 +860,43 @@ function presetRange(kind: string, now: number, tz: string): {
   return null;
 }
 
-function cubeWindowMatches(kind: string, cubeStart: number, period: Period): boolean {
+export function cubeWindowMatches(kind: string, cubeStart: number, period: Period): boolean {
   if (kind === '24h') {
     const want = localHourStart(period.startTs, period.tz);
     if (cubeStart === want) return true;
     return cubeStart === localHourStart(Math.max(0, want - 1), period.tz);
   }
   return cubeStart === period.startTs;
+}
+
+function previousCalendarStartTs(period: Period): number {
+  const y = localYMD(period.startTs, period.tz);
+  const prev = addDays(y.y, y.m0, y.d, -1);
+  return localDaySpan(period.tz, prev.y, prev.m0, prev.d).startTs;
+}
+
+function cubeIsPreviousCalendar(kind: string, cubeStart: number, period: Period): boolean {
+  if (kind !== 'yesterday' && kind !== '7d' && kind !== '30d') return false;
+  return cubeStart === previousCalendarStartTs(period);
+}
+
+/** Prefer an exact cube, then (yesterday only) today's cube when it still holds
+ *  the day that just ended, then the previous calendar window, then any cube
+ *  of that kind so midnight never grain-scans dash_visit / dash_uv_day. */
+async function lookupPeriodCube<T extends { start_ts?: number }>(
+  db: D1Database, siteId: string, kind: string, period: Period, sql: string,
+): Promise<{ row: T; kind: string } | null> {
+  const cube = await db.prepare(sql).bind(siteId, kind).first<T>();
+  if (cube && cubeWindowMatches(kind, cube.start_ts ?? 0, period)) return { row: cube, kind };
+  if (kind === 'yesterday') {
+    const today = await db.prepare(sql).bind(siteId, 'today').first<T>();
+    if (today && today.start_ts === period.startTs) return { row: today, kind: 'today' };
+  }
+  if (cube && cubeIsPreviousCalendar(kind, cube.start_ts ?? 0, period)) return { row: cube, kind };
+  if (cube && (kind === 'yesterday' || kind === '7d' || kind === '30d')) {
+    return { row: cube, kind };
+  }
+  return null;
 }
 
 export const CUBE_VISIT_DIMS: { dim: string; keySql: string }[] = [
@@ -1106,7 +1147,7 @@ export async function refreshSiteDashSummary(
   if (!await dashTablesReady(db)) return null;
   const tablesSet = existing ?? await existingEventTables(db);
   const coverFrom = localHourStart(now - COVER_HOURS * HOUR_MS, tz);
-  const histFrom = localHourStart(now - HISTORY_HOURS * HOUR_MS, tz);
+  const histFrom = localHourStart(historyFromTs(now, tz), tz);
   const present = await presentHours(db, siteId, histFrom, now + 1);
   const hours = pickRebuildHours(now, tz, present);
   for (const range of chunkRefreshRanges(hours, tz)) {
@@ -1142,14 +1183,20 @@ export async function refreshAllDashSummaries(
   }
 }
 
-/** True when dash_* exists for this site so alerts/quality can stay off live
- *  scans (including 00:00–00:04, when today has no closed hour yet). */
+/** True when this period's dash_* hours (or cube) cover the window. One hour
+ *  row is not enough: uncovered yesterday/7d/30d/custom must fall back to
+ *  4689980. Today 00:00–00:04 may stay on summaries if yesterday's last hour
+ *  exists (empty today vs a few live minutes). */
 async function dashSummaryReadable(db: D1Database, siteId: string, period: Period): Promise<boolean> {
   if (!await dashTablesReady(db)) return false;
   if (await summaryCoverageOk(db, siteId, period)) return true;
+  if (period.preset !== 'today') return false;
+  const todayStart = localDayStartTs(period.now, period.tz);
+  if (period.now < todayStart || period.now - todayStart >= 5 * 60_000) return false;
+  const yLast = localHourStart(Math.max(0, todayStart - 1), period.tz);
   const row = await db.prepare(
-    'SELECT 1 AS ok FROM dash_site_hour WHERE site_id=? LIMIT 1',
-  ).bind(siteId).first<{ ok: number }>();
+    'SELECT 1 AS ok FROM dash_site_hour WHERE site_id=? AND hour_ts=?',
+  ).bind(siteId, yLast).first<{ ok: number }>();
   return !!row;
 }
 
@@ -1176,10 +1223,11 @@ export async function summaryCoverageOk(
   const kind = period.preset && (CUBE_KINDS as readonly string[]).includes(period.preset)
     ? period.preset : null;
   if (kind && !skipCube) {
-    const cube = await db.prepare(
+    const found = await lookupPeriodCube(
+      db, siteId, kind, period,
       'SELECT start_ts FROM dash_period WHERE site_id=? AND kind=?',
-    ).bind(siteId, kind).first<{ start_ts: number }>();
-    if (cube && cubeWindowMatches(kind, cube.start_ts, period)) return true;
+    );
+    if (found) return true;
   }
   const need = coverageHours(period.startTs, stop, period.now, period.tz);
   if (!need.length) {
@@ -1259,10 +1307,13 @@ export async function metricsFromSummary(
   const kind = period.preset && (CUBE_KINDS as readonly string[]).includes(period.preset)
     ? period.preset : null;
   if (kind && buckets.length === 1) {
-    const cube = await db.prepare(
+    const found = await lookupPeriodCube<Parameters<typeof mapPeriodToRow>[0] & { start_ts?: number }>(
+      db, siteId, kind, period,
       'SELECT * FROM dash_period WHERE site_id=? AND kind=?',
-    ).bind(siteId, kind).first<Parameters<typeof mapPeriodToRow>[0] & { start_ts: number }>();
-    if (cube && cubeWindowMatches(kind, cube.start_ts, period)) return [mapPeriodToRow(cube)];
+    );
+    if (found) return [mapPeriodToRow(found.row)];
+    // Midnight window shift: do not scan dash_visit / dash_uv_day for 7d/30d.
+    if (kind === 'yesterday' || kind === '7d' || kind === '30d') return null;
   }
   const stop = Math.min(period.endTs, period.now + 1);
   const active = buckets.filter((b) => b.start < stop);
@@ -1571,10 +1622,11 @@ export async function breakdownFromSummary(
   const kind = period.preset && (CUBE_KINDS as readonly string[]).includes(period.preset)
     ? period.preset : null;
   if (kind && (!period.subDay || kind === '24h')) {
-    const cube = await db.prepare(
+    const found = await lookupPeriodCube<{ visitors: number; start_ts?: number }>(
+      db, siteId, kind, period,
       'SELECT visitors, start_ts FROM dash_period WHERE site_id=? AND kind=?',
-    ).bind(siteId, kind).first<{ visitors: number; start_ts: number }>();
-    if (cube && cubeWindowMatches(kind, cube.start_ts, period)) {
+    );
+    if (found) {
       const rows = await db.prepare(`
         SELECT d.key, d.uv, d.pageviews AS pv, d.events, d.pv_clean, d.uv AS uv_clean,
           d.sales, d.revenue AS total, d.currency, COALESCE(d.revenue_usd, d.revenue) AS revenue,
@@ -1591,9 +1643,10 @@ export async function breakdownFromSummary(
         WHERE d.site_id=? AND d.kind=? AND d.dim=?
         ORDER BY ${dim === 'entry_page' || dim === 'exit_page' ? 'd.visit_uv' : 'd.uv'} DESC, d.pageviews DESC, d.key
         LIMIT ?
-      `).bind(cube.visitors, siteId, kind, dim, limit).all<SummaryBreakdownRaw>();
+      `).bind(found.row.visitors, siteId, found.kind, dim, limit).all<SummaryBreakdownRaw>();
       return rows.results;
     }
+    if (kind === 'yesterday' || kind === '7d' || kind === '30d') return null;
   }
   const spec = dimLiveSpec(dim);
   if (!spec) return null;
@@ -1746,19 +1799,24 @@ export async function qualityFromSummary(
 ): Promise<QualitySummary | null> {
   if (!await dashSummaryReadable(db, siteId, period)) return null;
   const stop = Math.min(period.endTs, period.now + 1);
-  const days = alertHybridDayRange(period);
+  // Calendar cards use dash_site_day. Rolling 24h must use dash_site_hour over
+  // [period.startTs, stop) — not alertHybridDayRange (yesterday 00:00 through
+  // today, up to ~47h). Flags follow the same grain window.
+  const cal = !period.subDay;
+  const grain = cal ? 'dash_site_day' : 'dash_site_hour';
+  const col = cal ? 'day_ts' : 'hour_ts';
   const totals = await db.prepare(`
     SELECT COALESCE(SUM(clean),0) AS clean, COALESCE(SUM(suspect),0) AS suspect,
            COALESCE(SUM(bot),0) AS bot, COALESCE(SUM(crawler),0) AS crawler
-    FROM dash_site_day WHERE site_id=? AND day_ts>=? AND day_ts<?
-  `).bind(siteId, days.lo, days.hi).first<QualitySummary['totals']>();
+    FROM ${grain} WHERE site_id=? AND ${col}>=? AND ${col}<?
+  `).bind(siteId, period.startTs, stop).first<QualitySummary['totals']>();
   const dailyRows = await db.prepare(`
-    SELECT day_ts AS ts, COALESCE(SUM(clean+suspect+bot+crawler),0) AS pv, COALESCE(SUM(bot),0) AS bot_count,
+    SELECT ${col} AS ts, COALESCE(SUM(clean+suspect+bot+crawler),0) AS pv, COALESCE(SUM(bot),0) AS bot_count,
            COALESCE(SUM(suspect),0) AS suspect_count, COALESCE(SUM(crawler),0) AS crawler_count,
            COALESCE(SUM(clean),0) AS clean_count
-    FROM dash_site_day WHERE site_id=? AND day_ts>=? AND day_ts<?
-    GROUP BY day_ts ORDER BY day_ts
-  `).bind(siteId, days.lo, days.hi).all<{
+    FROM ${grain} WHERE site_id=? AND ${col}>=? AND ${col}<?
+    GROUP BY ${col} ORDER BY ${col}
+  `).bind(siteId, period.startTs, stop).all<{
     ts: number; pv: number; bot_count: number; suspect_count: number;
     crawler_count: number; clean_count: number;
   }>();
@@ -1784,7 +1842,7 @@ export async function qualityFromSummary(
     SELECT flag, SUM(n) AS n FROM dash_flag_hour
     WHERE site_id=? AND hour_ts>=? AND hour_ts<?
     GROUP BY flag
-  `).bind(siteId, days.lo, stop).all<{ flag: string; n: number }>();
+  `).bind(siteId, period.startTs, stop).all<{ flag: string; n: number }>();
   const flags: Record<string, number> = {};
   for (const n of ALL_FLAGS) flags[n] = 0;
   for (const r of flagRows.results) flags[r.flag] = r.n;
@@ -1867,9 +1925,8 @@ export async function alertStatsFromSummary(
   // Do not use the hour-aligned 24h cube for those alert fields.
   if (period.subDay) return alertStats24h(db, siteId, period);
   if (kind) {
-    const cube = await db.prepare(ALERT_PERIOD_SQL)
-      .bind(siteId, kind).first<AlertAggRow>();
-    if (cube && cubeWindowMatches(kind, cube.start_ts ?? 0, period)) return toAlertStats(cube);
+    const found = await lookupPeriodCube<AlertAggRow>(db, siteId, kind, period, ALERT_PERIOD_SQL);
+    if (found) return toAlertStats(found.row);
   }
   const days = alertHybridDayRange(period);
   const agg = await db.prepare(ALERT_DAY_SQL)

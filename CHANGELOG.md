@@ -64,11 +64,12 @@ breaking changes, always with a D1 migration and upgrade notes in
   65 minutes. After 0024, the first hourly cron is enough for unfiltered
   `period=today` (after `:05`; `00:00`–`00:04` UTC still live, small
   volume). `24h` needs the 25h window. 7d needs ~7 further hourly crons
-  of history; 30d ~30. Cron UV-day merges bind `hour_ts=?` (PK seek, not
+  of history; 30d ~31 (history starts at today-30d 00:00, up to 743h). Cron UV-day merges bind `hour_ts=?` (PK seek, not
   `json_each` over stored history). Session lookback has `last_active_at<?`.
   Cubes stage into `kind*` and swap in one transaction so breakdowns are
-  never half-built. Breakdown cubes require `start_ts` to match the period
-  (no yesterday cards on the new UTC day). 7d/30d totals count overlapping
+  never half-built. Today cubes still require `start_ts` to match (no
+  yesterday cards on the new UTC day); yesterday/7d/30d keep the previous
+  cube until rebuilt. 7d/30d totals count overlapping
   `dash_visit` rows and session engagement once, not a sum of daily visits
   or `engage_n`. Bounce/duration use `metric_start` in the period.
   `time_on_page` is `COUNT(dwell)` (scroll-only sessions are excluded).
@@ -82,18 +83,22 @@ breaking changes, always with a D1 migration and upgrade notes in
   `dash_uv_day` is `INSERT OR IGNORE` from rewritten hours plus a
   stale-visitor delete, not a full-day rewrite. 24h/7d cubes rebuild once
   their hours are covered (only 30d skips while many history gaps remain).
-  24h cubes stay readable at `:00`–`:05` via the previous hour. Unfiltered
-  quality reads `dash_site_*` / `dash_flag_hour`. Unfiltered alerts read
-  `dash_period` (or a SUM of at most 30 `dash_site_day` rows plus
-  `dash_alert_source_*`): cron stores all-verdict `visitors_all` /
-  `sessions_all` / `single_page_all` and per-source session counts keyed by
-  `sessions.started_at`, including bots. 7d/30d `visitors_all` is the sum of
-  daily UVs (4689980 `siteAggHybrid`), not COUNT(DISTINCT) across the window.
-  24h alert PV/UV is yesterday's full local day plus today; bounce / top
-  source stay on the rolling 24h hour window. Alerts/quality keep reading
-  dash_* at `00:00`–`00:04` when any hour row exists so midnight does not
-  scan `sessions`. Dashboard alert SELECTs do not scan `sessions` or
-  `dash_uv_all_*`.
+  24h cubes stay readable at `:00`–`:05` via the previous hour. Yesterday /
+  7d / 30d cubes stay readable at `00:00`–`00:04` from the previous window
+  (yesterday uses the `today` cube for the day that just ended) so those
+  cards do not scan `dash_visit` / `dash_uv_day`. Unfiltered quality reads
+  `dash_site_*` / `dash_flag_hour`; 24h quality is the rolling 24h hour
+  window, not yesterday+today. Unfiltered alerts read `dash_period` (or a
+  SUM of at most 30 `dash_site_day` rows plus `dash_alert_source_*`): cron
+  stores all-verdict `visitors_all` / `sessions_all` / `single_page_all` and
+  per-source session counts keyed by `sessions.started_at`, including bots.
+  7d/30d `visitors_all` is the sum of daily UVs (4689980 `siteAggHybrid`),
+  not COUNT(DISTINCT) across the window. 24h alert PV/UV is yesterday's
+  full local day plus today; bounce / top source stay on the rolling 24h
+  hour window. Today alerts/quality stay on dash_* at `00:00`–`00:04` only
+  if yesterday's last hour exists. Uncovered yesterday/7d/30d and custom
+  ranges older than retention fall back to the 4689980 path, not zeros.
+  Dashboard alert SELECTs do not scan `sessions` or `dash_uv_all_*`.
   `pruneDash` deletes exact staging kinds, not `kind LIKE '%*'`.
 - Dashboard loads fetch overview first, then the chart and primary cards,
   then country/browser/goals, then quality and alerts (`insightsReady`
