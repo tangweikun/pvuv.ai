@@ -14,16 +14,31 @@ const MEM_CAP = 400;
 const mem = new Map<string, { exp: number; body: string }>();
 const inflight = new Map<string, Promise<string>>();
 
-/** Stable cache identity from the request query. Ignores cookies / auth. */
-export function dashboardQueryKey(search: URLSearchParams | string): string {
+export type DashboardCacheScope = 'public' | 'owner' | 'api';
+
+/** Separate public vs authenticated kinds so identical query strings cannot collide. */
+export function dashboardCacheKind(scope: DashboardCacheScope, resource: string): string {
+  return `${scope}:${resource}`;
+}
+
+/** Stable cache identity. `fields` keeps only the params that route actually uses. */
+export function dashboardQueryKey(search: URLSearchParams | string, fields?: readonly string[]): string {
   const sp = typeof search === 'string' ? new URLSearchParams(search) : new URLSearchParams(search);
-  const keys = [...new Set(sp.keys())].sort();
+  const keys = (fields ? fields.filter((k) => sp.has(k)) : [...new Set(sp.keys())]).slice().sort();
   const out = new URLSearchParams();
   for (const k of keys) {
     for (const v of sp.getAll(k)) out.append(k, v);
   }
   return out.toString();
 }
+
+export const PUBLIC_OVERVIEW_FIELDS = ['period'] as const;
+export const PUBLIC_TIMESERIES_FIELDS = ['period', 'metric', 'interval'] as const;
+export const PUBLIC_BREAKDOWN_FIELDS = ['period', 'dim', 'limit'] as const;
+export const PUBLIC_BREAKDOWN_SOURCE_FIELDS = ['period', 'dim', 'limit', 'channel'] as const;
+export const OWNER_OVERVIEW_FIELDS = ['period', 'filters'] as const;
+export const OWNER_TIMESERIES_FIELDS = ['period', 'metric', 'interval', 'filters'] as const;
+export const OWNER_BREAKDOWN_FIELDS = ['period', 'dim', 'limit', 'key', 'filters'] as const;
 
 export function dashboardCacheMemKey(kind: string, siteId: string, params: string): string {
   return `${kind}|${siteId}|${params}`;

@@ -22,7 +22,12 @@
 import { parsePeriod, overview, sitesSummary, realtime, timeseries, breakdown, quality, alerts, anomalies, funnel, funnelDropoff, traffic, onlineVisitors, visitorsList, visitorProfile, ranking, adguardImpact, edge, vitals, conversionTiming, ApiError, FILTERABLE, type Filter, type FunnelStep } from '../../api/src/queries';
 import { onlineDashboard, onlineFilterDimensions } from '../../api/src/online-dashboard';
 import { withReadSession } from '../../api/src/d1-session';
-import { cachedDashboardJson, dashboardQueryKey } from '../../api/src/dashboard-cache';
+import {
+  cachedDashboardJson, dashboardCacheKind, dashboardQueryKey,
+  OWNER_BREAKDOWN_FIELDS, OWNER_OVERVIEW_FIELDS, OWNER_TIMESERIES_FIELDS,
+  PUBLIC_BREAKDOWN_FIELDS, PUBLIC_BREAKDOWN_SOURCE_FIELDS,
+  PUBLIC_OVERVIEW_FIELDS, PUBLIC_TIMESERIES_FIELDS,
+} from '../../api/src/dashboard-cache';
 import { parseBotDirectory } from '../../../shared/botdir';
 import { createToken } from '../../../shared/tokens';
 import { verifySession, SESSION_COOKIE } from '../../api/src/auth';
@@ -278,13 +283,14 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     const db = withReadSession(env.DB);
     const period = parsePeriod(url.searchParams.get('period'), site.timezone || 'UTC');
     const q = url.searchParams;
-    const cacheKey = dashboardQueryKey(q);
     let resp: Response | null = null;
     if (resource === 'meta') resp = json({ name: site.name, timezone: site.timezone });
     else if (resource === 'overview') {
-      resp = json(await cachedDashboardJson('overview', siteId, cacheKey, () => overview(db, siteId, period)));
+      resp = json(await cachedDashboardJson(dashboardCacheKind('public', 'overview'), siteId,
+        dashboardQueryKey(q, PUBLIC_OVERVIEW_FIELDS), () => overview(db, siteId, period)));
     } else if (resource === 'timeseries') {
-      resp = json(await cachedDashboardJson('timeseries', siteId, cacheKey,
+      resp = json(await cachedDashboardJson(dashboardCacheKind('public', 'timeseries'), siteId,
+        dashboardQueryKey(q, PUBLIC_TIMESERIES_FIELDS),
         () => timeseries(db, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day')));
     } else if (resource === 'quality') resp = json(await quality(db, siteId, period));
     else if (resource === 'vitals') resp = json(await vitals(db, siteId, period));
@@ -293,7 +299,9 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
       // aggregate dimensions only — nothing session/visitor-granular
       if (!['page', 'source', 'channel', 'country', 'device'].includes(dim)) throw new ApiError(400, 'dim not public');
       const channel = dim === 'source' ? q.get('channel') : null;
-      resp = json(await cachedDashboardJson('breakdown', siteId, cacheKey, () => breakdown(db, siteId, dim, period, parseInt(q.get('limit') ?? '20', 10), null,
+      const fields = dim === 'source' ? PUBLIC_BREAKDOWN_SOURCE_FIELDS : PUBLIC_BREAKDOWN_FIELDS;
+      resp = json(await cachedDashboardJson(dashboardCacheKind('public', 'breakdown'), siteId,
+        dashboardQueryKey(q, fields), () => breakdown(db, siteId, dim, period, parseInt(q.get('limit') ?? '20', 10), null,
         channel ? [{ dim: 'channel', value: channel }] : [])));
     }
     if (!resp) throw new ApiError(404, 'not found');
@@ -777,19 +785,21 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     const db = withReadSession(env.DB);
     const period = parsePeriod(url.searchParams.get('period'), site.timezone || 'UTC');
     const q = url.searchParams;
-    const cacheKey = dashboardQueryKey(q);
     const filters = parseFilters(q.get('filters'), resource === 'online_dashboard' ? onlineFilterDimensions : FILTERABLE);
     if (resource === 'online_dashboard') return json(await onlineDashboard(db, siteId, period.now, period.tz, filters));
     if (resource === 'realtime') return json(await realtime(db, siteId, Date.now(), undefined, url.searchParams.get('summary') !== '1'));
     if (resource === 'overview') {
-      return json(await cachedDashboardJson('overview', siteId, cacheKey, () => overview(db, siteId, period, filters)));
+      return json(await cachedDashboardJson(dashboardCacheKind('owner', 'overview'), siteId,
+        dashboardQueryKey(q, OWNER_OVERVIEW_FIELDS), () => overview(db, siteId, period, filters)));
     }
     if (resource === 'timeseries') {
-      return json(await cachedDashboardJson('timeseries', siteId, cacheKey,
+      return json(await cachedDashboardJson(dashboardCacheKind('owner', 'timeseries'), siteId,
+        dashboardQueryKey(q, OWNER_TIMESERIES_FIELDS),
         () => timeseries(db, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day', filters)));
     }
     if (resource === 'breakdown') {
-      return json(await cachedDashboardJson('breakdown', siteId, cacheKey,
+      return json(await cachedDashboardJson(dashboardCacheKind('owner', 'breakdown'), siteId,
+        dashboardQueryKey(q, OWNER_BREAKDOWN_FIELDS),
         () => breakdown(db, siteId, q.get('dim') ?? 'page', period, parseInt(q.get('limit') ?? '20', 10), q.get('key'), filters)));
     }
     if (resource === 'quality') return json(await quality(db, siteId, period, filters));

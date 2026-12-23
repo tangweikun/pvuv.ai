@@ -18,6 +18,26 @@ export const SESSION_BREAKDOWN_DIMS = new Set([
   'utm_campaign', 'utm_medium',
 ]);
 
+/** entry/exit live on sessions; the fast path filters the real columns. */
+export const SESSION_VISIT_PAGE_DIMS: Record<string, string> = {
+  entry_page: 'entry_page',
+  exit_page: 'exit_page',
+};
+
+/**
+ * Visit rows in the legacy path come from `normal`: not bot/crawler, not
+ * engagement, not identify. Session-table equivalent: drop bot/crawler
+ * verdicts, and drop sessions that never recorded a pageview (identify-only
+ * and engagement-only leave pageviews at 0).
+ */
+export const SESSION_VISIT_PREDICATE =
+  "verdict NOT IN ('bot','crawler') AND pageviews > 0";
+
+export function sessionVisitPredicate(alias = ''): string {
+  const col = alias ? `${alias}.` : '';
+  return `${col}verdict NOT IN ('bot','crawler') AND ${col}pageviews > 0`;
+}
+
 export function hasEventLevelFilter(filters: { dim: string }[]): boolean {
   return filters.some((f) => EVENT_LEVEL_DIMS.has(f.dim));
 }
@@ -31,15 +51,17 @@ export function canBreakdownFromSessions(dim: string, filters: { dim: string }[]
  * Visits + bounce/duration from the sessions row, used when the site has no
  * legacy tab-scoped sessions to split. Regular visits are 1:1 with sessions:
  * bounce is sessions.is_bounce, duration is last_pageview_at − started_at.
+ * `visitWhere` must use entry_page / exit_page, not SELECT aliases.
  */
 export function sessionVisitCtes(visitWhere: string): string {
-  const where = visitWhere ? `\n      WHERE ${visitWhere}` : '';
+  const extra = [SESSION_VISIT_PREDICATE, visitWhere].filter(Boolean).join(' AND ');
   return `, visits AS MATERIALIZED (
       SELECT session_id, 0 AS visit_no, started_at AS first,
         COALESCE(last_pageview_at, last_active_at) AS last,
         pageviews AS pv, last_pageview_at AS last_pageview,
         entry_page AS entry, exit_page AS exit
-      FROM candidates${where}
+      FROM candidates
+      WHERE ${extra}
     ), pvuv_visits AS (
       SELECT v.*,
         c.started_at AS metric_start,

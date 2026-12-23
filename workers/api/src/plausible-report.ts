@@ -2,7 +2,7 @@ import { SESSION_IDLE_MS } from '../../../shared/ids';
 import { RESERVED_EVENTS_SQL } from '../../../shared/events';
 import { addDays, dayStr, localMidnightUtc, localYMD, tzOffsetMs, weekdayMon0 } from '../../../shared/tz';
 import { type Period, type Filter, eventTables, ApiError } from './queries';
-import { canBreakdownFromSessions, LEGACY_TAB_SQL, sessionVisitCtes } from './dashboard-opt';
+import { canBreakdownFromSessions, LEGACY_TAB_SQL, SESSION_VISIT_PAGE_DIMS, sessionVisitCtes, sessionVisitPredicate } from './dashboard-opt';
 
 export interface ReportBucket {
   start: number;
@@ -186,10 +186,10 @@ function legacyTabCtes(visitFilters: string[]): string {
 export async function reportInput(db: D1Database, siteId: string, period: Period, filters: Filter[], reconstruct = true) {
   const stop = Math.min(period.endTs, period.now + 1);
   if (stop <= period.startTs) return null;
-  const vv: unknown[] = [];
-  const visitFilters = clauses(filters,visitPageDimensions,vv);
-  const needVisits = reconstruct || visitFilters.length > 0;
+  const needVisits = reconstruct || filters.some(f => f.dim === 'entry_page' || f.dim === 'exit_page');
   const splitTabs = needVisits && await siteNeedsTabReconstruction(db, siteId);
+  const vv: unknown[] = [];
+  const visitFilters = clauses(filters, splitTabs ? visitPageDimensions : SESSION_VISIT_PAGE_DIMS, vv);
   const tables = await eventTables(db, splitTabs ? 0 : period.startTs, stop);
   if (!tables.length) return null;
   const sv: unknown[] = [], ev: unknown[] = [];
@@ -371,7 +371,10 @@ async function sessionDimensionBreakdown(
   if (!tables.length) return [];
   const sv: unknown[] = [];
   const sessionFilters = clauses(filters, sessionDimensions, sv);
+  const vv: unknown[] = [];
+  const visitFilters = clauses(filters, SESSION_VISIT_PAGE_DIMS, vv);
   const key = groupedDimensions[dim];
+  const humanVisit = sessionVisitPredicate('c');
   const base = tables.map(table => `
     SELECT t.visitor_id,t.session_id,t.ts,t.event,t.verdict,t.revenue,t.revenue_usd,t.currency
     FROM candidates c CROSS JOIN ${table} t INDEXED BY idx_ev${table.slice(7)}_session
@@ -382,6 +385,7 @@ async function sessionDimensionBreakdown(
     WITH candidates AS MATERIALIZED (
       SELECT * FROM sessions WHERE site_id=? AND last_active_at>=? AND started_at<?
         ${sessionFilters.length ? ' AND '+sessionFilters.join(' AND ') : ''}
+        ${visitFilters.length ? ' AND '+visitFilters.join(' AND ') : ''}
     ), eligible AS MATERIALIZED (${base}),
     base AS (
       SELECT ${key} AS key,e.* FROM eligible e JOIN candidates c USING(session_id)
@@ -405,6 +409,7 @@ async function sessionDimensionBreakdown(
       SELECT ${key} AS key,COUNT(*) AS visits,COUNT(DISTINCT c.visitor_id) AS uv
       FROM candidates c
       WHERE c.started_at<? AND COALESCE(c.last_pageview_at, c.last_active_at)>=?
+        AND ${humanVisit}
       GROUP BY ${key}
     ), pvuv_by_key AS (
       SELECT ${key} AS key,COUNT(*) AS bounce_sessions,
@@ -412,6 +417,7 @@ async function sessionDimensionBreakdown(
         ROUND(AVG(CASE WHEN c.last_pageview_at IS NOT NULL THEN c.last_pageview_at-c.started_at END)/1000.0) AS visit_duration
       FROM candidates c
       WHERE c.started_at<? AND c.started_at>=?
+        AND ${humanVisit}
       GROUP BY ${key}
     )
     SELECT e.*, d.n AS denominator,g.n AS group_denominator,
@@ -421,7 +427,7 @@ async function sessionDimensionBreakdown(
       LEFT JOIN visits_by_key v USING(key) LEFT JOIN pvuv_by_key q USING(key)
     ORDER BY e.uv DESC, e.pv DESC,e.key LIMIT ?
   `).bind(
-    siteId, period.startTs, stop, ...sv,
+    siteId, period.startTs, stop, ...sv, ...vv,
     ...tables.flatMap(() => [period.startTs, stop]),
     stop, period.startTs, stop, period.startTs, limit,
   ).all<BreakdownRaw>();
