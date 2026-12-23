@@ -29,19 +29,28 @@ breaking changes, always with a D1 migration and upgrade notes in
   to 0 instead of `raw.visit_no`, which does not exist.
 - Period and session-history event scans walk `idx_ev*_site_ts` (`site_id`,
   `ts`) once, then keep candidate rows with `session_id IN (SELECT … FROM
-  candidates)`. They do not INNER JOIN candidates onto that index: without
-  `sqlite_stat1`, D1 can put candidates outer and repeat the whole time-range
-  search once per session. Lookback is capped at `SESSION_MAX_SPAN_MS` (one
-  day) before the period start so one long-lived session cannot widen the
-  site scan. Tab reconstruction still uses the session index. Page and source
-  stay on this live path — existing daily rollups do not match live UV, visits,
-  bot exclusion, or entry-page bounce. Dashboard loads fetch overview first,
-  then the chart and primary cards, then country/browser/goals, then quality
-  and alerts.
+  candidates)`. They do not INNER JOIN candidates onto that index or onto
+  eligible event rows: without `sqlite_stat1`, D1 can put candidates outer
+  and repeat the scan once per session (quadratic on browser/goal). Lookback
+  is the candidate's real `started_at` (not a one-day cap) so long-lived
+  sessions keep their events. Visit assembly still requires `e.ts >=
+  c.started_at`. Tab reconstruction still uses the session index.
+- Unfiltered overview, timeseries (including `metric=uv`), page, source,
+  country, browser, goals, and the other dashboard breakdowns read hourly
+  `dash_*` summary tables instead of scanning raw events. Period UV is
+  `COUNT(DISTINCT visitor_id)` over `dash_uv_hour` / `dash_dim_uv`, never a
+  sum of hourly distinct counts. Daily `rollup_*` tables are not used for
+  those cards. Filtered views and missing coverage fall back to the live
+  path. Summaries refresh on the existing hourly cron (`5 * * * *`, at
+  minute 5); today's numbers can lag up to about 65 minutes.
+- Dashboard loads fetch overview first, then the chart and primary cards,
+  then country/browser/goals, then quality and alerts (`insightsReady`
+  waits for that third wave, not only for page).
 - Migration `0023_sessions_last_active_index.sql` adds
   `sessions(site_id, last_active_at)` so period windows do not scan a site's
-  full session history. Apply with `npm run db:migrate:remote` when you are
-  ready; this release does not apply it for you.
+  full session history. Migration `0024_dash_hour_summaries.sql` adds the
+  hourly summary tables. Apply with `npm run db:migrate:remote` when you are
+  ready; this release does not apply them for you.
 
 ## [0.1.0] — 2026-11-03
 

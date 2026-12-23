@@ -1,13 +1,14 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { reportBreakdown, reportBuckets, reportInput, reportMetrics } from './plausible-report.ts';
 import { parsePeriod, type Filter, type Period } from './queries.ts';
+import { localHourStart, refreshSiteDashSummary } from './dash-summary.ts';
 
 const SITE = 'site1';
 const T0 = Date.UTC(2026, 11, 23, 0, 0, 0);
@@ -128,8 +129,8 @@ function filter(dim: string, value: string): Filter {
 }
 
 function overview(rows: { slot: number; visits?: number; visitors?: number; pageviews?: number; events?: number }[]) {
-  return rows.map((r) => ({
-    slot: r.slot,
+  return rows.map((r, i) => ({
+    slot: r.slot ?? i,
     visits: r.visits ?? 0,
     visitors: r.visitors ?? 0,
     pageviews: r.pageviews ?? 0,
@@ -214,6 +215,7 @@ describe('generated report SQL on node:sqlite', () => {
     assert.match(periodScan.sql, /INDEXED BY idx_ev202612_site_ts/);
     assert.doesNotMatch(periodScan.sql, /idx_ev202612_session/);
     assert.match(periodScan.sql, /t\.site_id=\? AND t\.ts>=\? AND t\.ts<\?/);
+    assert.match(periodScan.sql, /t\.session_id IN \(SELECT session_id FROM candidates\)/);
 
     const visitScan = await reportInput(d1, SITE, dayPeriod, [], true);
     assert.ok(visitScan);
@@ -310,5 +312,33 @@ describe('generated report SQL on node:sqlite', () => {
     const sources = await reportBreakdown(d1, SITE, 'source', dayPeriod, 10, []);
     assert.equal(sources.some((r) => r.key === 'newsletter'), false);
     assertSameReport('source ignores rollup', sources, await deployed.reportBreakdown(d1, SITE, 'source', dayPeriod, 10, []));
+  });
+
+  it('does not JOIN candidates onto eligible for event-level live breakdowns', () => {
+    const src = readFileSync(new URL('./plausible-report.ts', import.meta.url), 'utf8');
+    assert.doesNotMatch(src, /FROM eligible e JOIN candidates c USING\(session_id\)/);
+    assert.match(src, /JOIN sessions s ON s\.site_id=\? AND s\.session_id=e\.session_id/);
+  });
+
+  it('serves unfiltered cards from dash_* after refresh and still matches 4689980', async () => {
+    const sqlite = seed();
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    const d1 = sqliteD1(sqlite);
+    const live = await Promise.all(liveCases(d1).map(async (c) => ({ name: c.name, rows: await c.run(deployed) })));
+    await refreshSiteDashSummary(d1, SITE, 'UTC', NOW);
+    const current: LegacyReport = { reportMetrics, reportBreakdown };
+    for (const c of liveCases(d1)) {
+      assertSameReport(`${c.name} after summary vs 4689980`, await c.run(current), live.find((r) => r.name === c.name)!.rows);
+    }
+    const p24 = parsePeriod('24h', 'UTC', NOW);
+    const cases24 = [
+      { name: '24h overview', run: (mod: LegacyReport) => mod.reportMetrics(d1, SITE, p24, reportBuckets(p24, 'total'), []) },
+      { name: '24h page', run: (mod: LegacyReport) => mod.reportBreakdown(d1, SITE, 'page', p24, 10, []) },
+      { name: '24h source', run: (mod: LegacyReport) => mod.reportBreakdown(d1, SITE, 'source', p24, 10, []) },
+    ];
+    for (const c of cases24) {
+      assertSameReport(`${c.name} after summary vs 4689980`, await c.run(current), await c.run(deployed));
+    }
+    assert.equal(localHourStart(dayPeriod.startTs, 'UTC'), dayPeriod.startTs);
   });
 });

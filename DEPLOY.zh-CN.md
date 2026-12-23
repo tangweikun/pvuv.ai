@@ -176,6 +176,13 @@ to apply"）。之后每个月的 `events_YYYYMM` 分表由 consumer 自动创�
 `npm run db:migrate:remote` **在部署 Worker 之前或同时**打上该索引。给很大的
 `sessions` 表建索引是对 D1 的写操作，建议放在维护窗口。
 
+未筛选的仪表盘卡片读的是 `migrations/0024_dash_hour_summaries.sql` 里的
+按小时 `dash_*` 表。应用 0024 必须 **在部署会读写这些表的 API 和 cron 之前或同时**；
+本仓库不会替你打到生产。缺 0024 时 API 会回退到实时扫事件。0024 后第一次
+cron 会回填大约 25 个本地小时（覆盖 `period=24h`），之后每小时只重写上一小时
+和当前小时。数字可能等到下一次 `:05` cron 才更新（最多约 65 分钟）。不要为此
+打开 D1 付费附加功能。
+
 ### D1 读复制（仪表盘查询）
 
 console 与 API Worker 的仪表盘 SELECT 走
@@ -184,10 +191,10 @@ console 与 API Worker 的仪表盘 SELECT 走
 用 wrangler 或应用代码去开。打开之后这些读可以落到副本；ingest/consumer 的
 写，以及鉴权（`/api/me`、token 的 `last_used_at`）仍走主库绑定。
 
-仪表盘报表通过 `idx_ev*_site_ts`（`site_id`, `ts`）扫描事件，再用
-`IN (SELECT session_id FROM candidates)` 限制候选会话。没有新迁移，也不改
-cron。headline 数字仍走实时路径（定义与之前相同）；页面/来源不用每日
-rollup，因为那些表对不上实时的 visits、机器人排除和 entry/exit。
+未筛选的 overview / timeseries / breakdown 读 `dash_*` 小时汇总。带筛选的
+视图仍通过 `idx_ev*_site_ts`（`site_id`, `ts`）扫事件，并用
+`IN (SELECT session_id FROM candidates)` 限制候选会话。页面/来源不用每日
+`rollup_*`，因为那些表对不上实时的 visits、机器人排除和 entry/exit。
 
 然后部署提供仪表盘的 Worker：
 

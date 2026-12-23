@@ -194,6 +194,15 @@ with** the worker deploy so those queries can use the index. Creating the
 index is a write against D1; do it in a maintenance window on a large
 `sessions` table.
 
+Unfiltered dashboard cards read hourly `dash_*` tables from
+`migrations/0024_dash_hour_summaries.sql`. Apply 0024 **before or with** the
+API and cron deploys that read and refresh those tables; this tree does not
+apply it to production for you. If 0024 is missing, the API falls back to
+live event scans. The first cron run after 0024 backfills about 25 local
+hours (so `period=24h` is covered); later runs rewrite the previous and
+current hour only. Numbers can lag until the next `:05` cron (up to ~65
+minutes). Do not enable D1 paid add-ons for this.
+
 ### D1 read replication (dashboard reads)
 
 The console and API workers issue dashboard SELECTs through
@@ -204,12 +213,11 @@ wrangler or from application code. After it is on, those reads can land on a
 replica; ingest/consumer writes and auth (`/api/me`, token `last_used_at`)
 still use the primary binding.
 
-Dashboard reports scan events through `idx_ev*_site_ts` (`site_id`, `ts`)
+Unfiltered overview / timeseries / breakdown read `dash_*` hour summaries.
+Filtered views still scan events through `idx_ev*_site_ts` (`site_id`, `ts`)
 and filter candidate sessions with `IN (SELECT session_id FROM candidates)`.
-No new migration and no cron change. Headline numbers stay on the live path
-(same definitions as before); daily rollups are not used for page/source
-cards because those tables do not match live visits, bot exclusion, or
-entry/exit.
+Daily `rollup_*` tables are not used for page/source cards because those
+tables do not match live visits, bot exclusion, or entry/exit.
 
 Then deploy the workers that serve the dashboard:
 

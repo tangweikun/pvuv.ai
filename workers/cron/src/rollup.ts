@@ -42,6 +42,7 @@ function localHour(ts: number, tz: string): number {
 }
 import { FLAG, FAKE_SEARCH_MASK, searchRefDomainSql } from '../../../shared/flags';
 import { monthSuffix, eventsTableName, eventsIndexDDL, ensureEventColumns, RESERVED_EVENTS_SQL } from '../../../shared/events';
+import { refreshAllDashSummaries } from '../../api/src/dash-summary';
 
 export async function runHourlyRollup(env: Env): Promise<void> {
   const now = Date.now();
@@ -78,6 +79,7 @@ export async function runHourlyRollup(env: Env): Promise<void> {
       await rollupSiteDay(env.DB, site.site_id, span.day, span.startTs, span.endTs, existing, idleCutoff);
     }
   }
+  await refreshAllDashSummaries(env.DB, sites.results, now, existing);
 }
 
 /**

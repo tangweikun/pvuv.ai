@@ -40,6 +40,7 @@ export function PublicDashboardPage({ siteId, token }: { siteId: string; token: 
   const [loading, setLoading] = useState(true);
   const [cardsReady, setCardsReady] = useState(false);
   const [secondaryReady, setSecondaryReady] = useState(false);
+  const [insightsReady, setInsightsReady] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -62,6 +63,7 @@ export function PublicDashboardPage({ siteId, token }: { siteId: string; token: 
     setLoading(true);
     setCardsReady(false);
     setSecondaryReady(false);
+    setInsightsReady(false);
     api.publicOverview(siteId, token, period)
       .then((ov) => {
         if (!alive) return;
@@ -122,7 +124,8 @@ export function PublicDashboardPage({ siteId, token }: { siteId: string; token: 
         setCountries(cn.rows ?? []);
         setDevices(dv.rows ?? []);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => { if (alive) setInsightsReady(true); });
     return () => {
       alive = false;
     };
@@ -305,7 +308,7 @@ export function PublicDashboardPage({ siteId, token }: { siteId: string; token: 
           onTabChange={setBottomTab}
           isPublic
           publicToken={token}
-          ready={secondaryReady}
+          ready={insightsReady}
         />
       </main>
     </div>

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Calendar,
   Check,
@@ -176,11 +176,19 @@ export function SiteDashboardPage({ siteId }: { siteId: string }) {
   const [refresh, setRefresh] = useState(0);
   const [cardsReady, setCardsReady] = useState(false);
   const [secondaryReady, setSecondaryReady] = useState(false);
+  const [insightsReady, setInsightsReady] = useState(false);
+  const wave3 = useRef({ geo: false, device: false, goal: false });
+  const finishWave3 = (key: 'geo' | 'device' | 'goal') => {
+    wave3.current[key] = true;
+    if (wave3.current.geo && wave3.current.device && wave3.current.goal) setInsightsReady(true);
+  };
   useEffect(() => {
     if (online) return;
     let current = true;
     setCardsReady(false);
     setSecondaryReady(false);
+    setInsightsReady(false);
+    wave3.current = { geo: false, device: false, goal: false };
     api.overview(siteId, period, filters).then(data => { if (current) setOverview(data); })
       .catch(() => { if (current) setOverview(null); })
       .finally(() => { if (current) setCardsReady(true); });
@@ -190,7 +198,8 @@ export function SiteDashboardPage({ siteId }: { siteId: string }) {
     if (online || !secondaryReady) return;
     let current = true;
     api.breakdown(siteId, 'goal', period, 20, filters).then(data => { if (current) setGoalRows(data.rows); })
-      .catch(() => { if (current) setGoalRows([]); });
+      .catch(() => { if (current) setGoalRows([]); })
+      .finally(() => { if (current) finishWave3('goal'); });
     return () => { current = false; };
   }, [siteId, period, filtersKey, refresh, online, secondaryReady]);
   useEffect(() => {
@@ -266,7 +275,10 @@ export function SiteDashboardPage({ siteId }: { siteId: string }) {
         if (alive) setGeoRows([]);
       })
       .finally(() => {
-        if (alive) setGeoLoading(false);
+        if (alive) {
+          setGeoLoading(false);
+          finishWave3('geo');
+        }
       });
     return () => {
       alive = false;
@@ -287,7 +299,10 @@ export function SiteDashboardPage({ siteId }: { siteId: string }) {
         if (alive) setDeviceRows([]);
       })
       .finally(() => {
-        if (alive) setDeviceLoading(false);
+        if (alive) {
+          setDeviceLoading(false);
+          finishWave3('device');
+        }
       });
     return () => {
       alive = false;
@@ -841,7 +856,7 @@ export function SiteDashboardPage({ siteId }: { siteId: string }) {
                 overview={overview}
                 goals={goalRows}
                 goalsOnly={online}
-                ready={online || secondaryReady}
+                ready={online || insightsReady}
                 activeTab={online ? 'goals' : bottomTab}
                 onTabChange={setBottomTab}
                 onSiteUpdated={() => void loadSitesAndMe()}

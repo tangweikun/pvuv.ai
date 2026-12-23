@@ -22,7 +22,6 @@ import {
   visitNoExpr,
   visitOverlapsPeriod,
 } from './dashboard-opt.ts';
-import { SESSION_MAX_SPAN_MS } from '../../../shared/ids.ts';
 import {
   cachedDashboardJson,
   clearDashboardCache,
@@ -67,7 +66,8 @@ describe('event vs session breakdown plans', () => {
 
   it('builds visit CTEs from ordinary events without tab reconstruction', () => {
     const sql = sessionVisitCtes('');
-    assert.match(sql, /FROM raw e/);
+    assert.match(sql, /FROM raw e JOIN candidates c USING\(session_id\)/);
+    assert.match(sql, /e\.ts>=c\.started_at/);
     assert.match(sql, /JOIN candidates c/);
     assert.match(sql, /is_bounce/);
     assert.match(sql, /last_pageview_at/);
@@ -78,7 +78,8 @@ describe('event vs session breakdown plans', () => {
 
   it('excludes bot/crawler per event, not by the session verdict or pageviews', () => {
     const sql = sessionVisitCtes('');
-    assert.match(sql, /FROM raw e/);
+    assert.match(sql, /FROM raw e JOIN candidates c USING\(session_id\)/);
+    assert.match(sql, /e\.ts>=c\.started_at/);
     assert.match(sql, /e\.verdict NOT IN \('bot','crawler'\)/);
     assert.doesNotMatch(sql, /pageviews\s*>\s*0/);
     assert.doesNotMatch(sql, /c\.verdict NOT IN/);
@@ -175,9 +176,9 @@ describe('event vs session breakdown plans', () => {
     const history = eventTableRange('session-history', { periodStart, stop, now, minStartedAt: started });
     assert.deepEqual(history, { start: started, end: now + 1 });
     assert.ok(history && history.start > 0);
-    const zombie = Date.parse('2026-12-20T00:00:00Z');
-    const clamped = eventTableRange('session-history', { periodStart, stop, now, minStartedAt: zombie });
-    assert.deepEqual(clamped, { start: periodStart - SESSION_MAX_SPAN_MS, end: now + 1 });
+    const longLived = Date.parse('2026-12-20T00:00:00Z');
+    const unclamped = eventTableRange('session-history', { periodStart, stop, now, minStartedAt: longLived });
+    assert.deepEqual(unclamped, { start: longLived, end: now + 1 });
     assert.deepEqual(
       eventTableRange('unbounded', { periodStart, stop, now, minStartedAt: started }),
       { start: 0, end: stop },

@@ -7,6 +7,7 @@ import {
   eventScanFrom, eventScanWhere, eventTableRange, LEGACY_TAB_SQL,
   sessionVisitCtes, visitEventPredicate, visitNoExpr, type EventScanWindow,
 } from './dashboard-opt';
+import { breakdownFromSummary, metricsFromSummary } from './dash-summary';
 
 export interface ReportBucket {
   start: number;
@@ -220,8 +221,10 @@ export async function reportInput(db: D1Database, siteId: string, period: Period
   const goals = filters.filter(f => f.dim === 'goal');
   const goalBinds: unknown[] = [];
   const goalFilters = clauses(goals, {goal: 'e.event'}, goalBinds);
-  const restrictToCandidates = scan !== 'period' || sessionFilters.length > 0;
-  const where = eventScanWhere(scan, restrictToCandidates);
+  // Always restrict to candidates on the live path. A period scan with
+  // restrictToCandidates=false plus JOIN candidates on eligible is a nested
+  // loop (SCAN e then SCAN c) on D1 without sqlite_stat1.
+  const where = eventScanWhere(scan, scan !== 'unbounded');
   const tableBinds = eventScanBinds(scan, {
     siteId, now: period.now, rangeStart: range.start, rangeEnd: range.end,
   });
@@ -257,6 +260,10 @@ export async function reportMetrics(
   db: D1Database, siteId: string, period: Period, buckets: ReportBucket[], filters: Filter[], metric?: string,
 ): Promise<ReportRow[]> {
   if (!buckets.length) return [];
+  if (!filters.length) {
+    const summary = await metricsFromSummary(db, siteId, period, buckets);
+    if (summary) return summary;
+  }
   const wantVisits = !metric || visitMetrics.has(metric);
   const wantPvuv = !metric || pvuvMetrics.has(metric);
   const wantEngagement = !metric || engagementMetrics.has(metric);
@@ -403,7 +410,8 @@ async function sessionDimensionBreakdown(
   if (!tables.length) return [];
   const sv: unknown[] = [];
   const sessionFilters = clauses(filters, sessionDimensions, sv);
-  const key = groupedDimensions[dim];
+  const candKey = groupedDimensions[dim];
+  const key = candKey.replace(/\bc\./g, 's.');
   const inVisit = 'EXISTS (SELECT 1 FROM visit_sessions v WHERE v.session_id=c.session_id)';
   const tableBinds = eventScanBinds('session-history', {
     siteId, now: period.now, rangeStart: range.start, rangeEnd: range.end,
@@ -425,7 +433,8 @@ async function sessionDimensionBreakdown(
       HAVING MIN(e.ts)<? AND MAX(e.ts)>=?
     ),
     base AS (
-      SELECT ${key} AS key,e.* FROM eligible e JOIN candidates c USING(session_id)
+      SELECT ${key} AS key,e.* FROM eligible e
+      JOIN sessions s ON s.site_id=? AND s.session_id=e.session_id
     ), denominator AS (
       SELECT COUNT(DISTINCT visitor_id) AS n FROM eligible
     ), group_denominator AS (
@@ -443,18 +452,18 @@ async function sessionDimensionBreakdown(
       WHERE b.key IS NOT NULL AND b.key<>''
       GROUP BY b.key
     ), visits_by_key AS (
-      SELECT ${key} AS key,COUNT(*) AS visits,COUNT(DISTINCT c.visitor_id) AS uv
+      SELECT ${candKey} AS key,COUNT(*) AS visits,COUNT(DISTINCT c.visitor_id) AS uv
       FROM candidates c
       WHERE ${inVisit}
-      GROUP BY ${key}
+      GROUP BY ${candKey}
     ), pvuv_by_key AS (
-      SELECT ${key} AS key,COUNT(*) AS bounce_sessions,
+      SELECT ${candKey} AS key,COUNT(*) AS bounce_sessions,
         SUM(COALESCE(c.is_bounce,0)) AS bounces,
         ROUND(AVG(CASE WHEN c.last_pageview_at IS NOT NULL THEN c.last_pageview_at-c.started_at END)/1000.0) AS visit_duration
       FROM candidates c
       WHERE c.started_at<? AND c.started_at>=?
         AND ${inVisit}
-      GROUP BY ${key}
+      GROUP BY ${candKey}
     )
     SELECT e.*, d.n AS denominator,g.n AS group_denominator,
       v.visits,v.uv AS visit_uv,q.bounce_sessions,q.bounces,q.visit_duration
@@ -465,7 +474,7 @@ async function sessionDimensionBreakdown(
   `).bind(
     siteId, period.startTs, stop, ...sv,
     ...tables.flatMap(() => tableBinds),
-    period.startTs, stop, stop, period.startTs,
+    period.startTs, stop, stop, period.startTs, siteId,
     stop, period.startTs, limit,
   ).all<BreakdownRaw>();
   return mapBreakdownRows(dim, result.results, false);
@@ -479,6 +488,10 @@ export async function reportBreakdown(
   const isEntryExit = dim === 'entry_page' || dim === 'exit_page';
   const isExit = dim === 'exit_page';
   const includeVisits = isPages || isEntryExit || ['source','channel','referrer','utm_campaign','utm_medium','country','device'].includes(dim);
+  if (!filters.length) {
+    const summary = await breakdownFromSummary(db, siteId, dim, period, limit);
+    if (summary) return mapBreakdownRows(dim, summary, false);
+  }
   const maybeSession = canBreakdownFromSessions(dim, filters);
   const splitTabs = maybeSession && await siteNeedsTabReconstruction(db, siteId);
   if (maybeSession && !splitTabs) {
@@ -487,13 +500,16 @@ export async function reportBreakdown(
   const input = await reportInput(db, siteId, period, filters, includeVisits);
   if (!input) return [];
   const key = groupedDimensions[dim];
+  const keyUsesSession = /\bc\./.test(key);
+  const keySql = key.replace(/\bc\./g, 's.');
   const visitKey = isPages ? 'v.entry' : key;
   const visitMatch = input.matchingVisit
     ? 'AND EXISTS (SELECT 1 FROM matching m WHERE m.session_id=v.session_id AND m.visit_no=v.visit_no)' : '';
   const result = await db.prepare(`
     WITH ${input.sql},
     base AS (
-      SELECT ${key} AS key,e.* FROM eligible e JOIN candidates c USING(session_id)
+      SELECT ${keySql} AS key,e.* FROM eligible e
+      ${keyUsesSession ? 'JOIN sessions s ON s.site_id=? AND s.session_id=e.session_id' : ''}
       ${isEntryExit ? 'JOIN visits v USING(session_id,visit_no)' : ''}
       ${dim === 'goal' ? 'WHERE '+conversion : ''}
     ), denominator AS (
@@ -548,7 +564,7 @@ export async function reportBreakdown(
       ${isExit ? 'LEFT JOIN exit_pageviews x USING(key)' : ''}
       ${isPages ? 'LEFT JOIN measured_pages p USING(key)' : ''}
     ORDER BY ${isEntryExit ? 'v.uv' : 'e.uv'} DESC, e.pv DESC,e.key LIMIT ?
-  `).bind(...input.args,...(includeVisits ? [Math.min(period.endTs,period.now+1),period.startTs,Math.min(period.endTs,period.now+1),period.startTs] : []),
+  `).bind(...input.args,...(keyUsesSession ? [siteId] : []),...(includeVisits ? [Math.min(period.endTs,period.now+1),period.startTs,Math.min(period.endTs,period.now+1),period.startTs] : []),
     ...(isPages ? [period.startTs,Math.min(period.endTs,period.now+1)] : []),limit).all<BreakdownRaw>();
   return mapBreakdownRows(dim, result.results, input.hasGoal);
 }

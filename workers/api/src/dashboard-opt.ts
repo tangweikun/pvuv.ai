@@ -4,7 +4,6 @@
  * decides *which* plan to use and the session-visit CTE shape.
  */
 
-import { SESSION_MAX_SPAN_MS } from '../../../shared/ids';
 
 /** Dims stored on events, not on sessions — these force the event scan. */
 export const EVENT_LEVEL_DIMS = new Set([
@@ -69,16 +68,21 @@ export function canBreakdownFromSessions(dim: string, filters: { dim: string }[]
 /**
  * How far back to read events for candidate sessions.
  * - unbounded: leftover tab reconstruction (session_id index, all months)
- * - session-history: overlapping sessions from max(MIN(started_at),
- *   periodStart - SESSION_MAX_SPAN_MS) through now, walked once via
- *   idx_ev*_site_ts and filtered with session_id IN (candidates)
- * - period: in-period events only via idx_ev*_site_ts (no visit reconstruction)
+ * - session-history: overlapping sessions from MIN(started_at) through now,
+ *   walked once via idx_ev*_site_ts and filtered with session_id IN (candidates).
+ *   Do not cap lookback at SESSION_MAX_SPAN_MS: that drops ordinary events of
+ *   sessions that started earlier and stayed active.
+ * - period: in-period events via idx_ev*_site_ts, still restricted to
+ *   candidates so D1 cannot nested-loop the time range (and so the denominator
+ *   cannot include events whose session is not a candidate).
  *
  * Do not INNER JOIN candidates onto a site_ts INDEXED BY scan. Without
  * sqlite_stat1, D1 can put candidates outer and re-run the whole time-range
  * search once per session. Restricting with IN (SELECT session_id FROM
- * candidates) keeps one range scan. The session_id index stays off this path:
- * it is only (session_id) and reads each session's full history first.
+ * candidates) keeps one range scan. Event-level breakdowns must not JOIN
+ * candidates onto eligible either — that is the same nested loop. The
+ * session_id index stays off this path: it is only (session_id) and reads
+ * each session's full history first. Unfiltered cards read dash_* summaries.
  */
 export type EventScanWindow = 'unbounded' | 'session-history' | 'period';
 
@@ -110,11 +114,8 @@ export function eventTableRange(
   if (window === 'unbounded') return { start: 0, end: args.stop };
   if (window === 'period') return { start: args.periodStart, end: args.stop };
   if (args.minStartedAt == null) return null;
-  // One zombie session (pulse-refreshed last_active) must not widen the
-  // whole-site site_ts walk to many days. Sessions are cut at 30 min idle or
-  // local midnight, so one day of slack before periodStart is enough.
   return {
-    start: Math.max(args.minStartedAt, args.periodStart - SESSION_MAX_SPAN_MS),
+    start: args.minStartedAt,
     end: args.now + 1,
   };
 }
@@ -206,8 +207,8 @@ export function sessionVisitCtes(visitWhere: string): string {
           MAX(e.ts) FILTER (WHERE e.event='pageview') AS last_pageview,
           SUBSTR(MIN(printf('%016d%016d',e.ts,e.id)||e.path) FILTER (WHERE e.event='pageview'),33) AS entry,
           SUBSTR(MAX(printf('%016d%016d',e.ts,e.id)||e.path) FILTER (WHERE e.event='pageview'),33) AS exit
-        FROM raw e
-        WHERE ${pred}
+        FROM raw e JOIN candidates c USING(session_id)
+        WHERE ${pred} AND e.ts>=c.started_at
         GROUP BY e.session_id
       ) assembled${extra}
     ), pvuv_visits AS (
