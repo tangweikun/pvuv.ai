@@ -23,10 +23,23 @@ breaking changes, always with a D1 migration and upgrade notes in
   the old `normal` CTE: any non-engagement, non-identify, non-bot event
   (including `form_start` with no pageview). Session `verdict` is not the
   visit test. `entry_page` / `exit_page` stay first/last pageview. Candidate
-  sessions still load ordinary events from their own `started_at` (session_id
-  index), so a visit that crosses the period start keeps its original bucket,
-  pageview count, and entry page. Fast-path `entry_page` / `exit_page` filters
-  compare `visit_no` to 0 instead of `raw.visit_no`, which does not exist.
+  sessions still load ordinary events from their own `started_at`, so a visit
+  that crosses the period start keeps its original bucket, pageview count, and
+  entry page. Fast-path `entry_page` / `exit_page` filters compare `visit_no`
+  to 0 instead of `raw.visit_no`, which does not exist.
+- Period and session-history event scans walk `idx_ev*_site_ts` (`site_id`,
+  `ts`) instead of `idx_ev*_session`. The session index is only `(session_id)`,
+  so joining every overlapping session through it read that session's full
+  history (pulses included) and then applied the time filter. Tab
+  reconstruction still uses the session index. Unfiltered page and source
+  cards read `rollup_page_daily` / `rollup_source_daily` when every local day
+  in the period has a `rollup_site_daily` row (hourly cron at `:05`); missing
+  days or any filter fall back to the live scan. Overview, hourly timeseries,
+  country, and browser stay on the live `site_ts` path because the site daily
+  rollup has no non-bot UV and no hourly buckets. Dashboard cards other than
+  overview and the chart wait until overview returns so one load does not
+  issue every scan at once. Today's rollup page/source numbers can lag by up
+  to about an hour.
 - Migration `0023_sessions_last_active_index.sql` adds
   `sessions(site_id, last_active_at)` so period windows do not scan a site's
   full session history. Apply with `npm run db:migrate:remote` when you are

@@ -38,6 +38,7 @@ export function PublicDashboardPage({ siteId, token }: { siteId: string; token: 
   const [devices, setDevices] = useState<BreakdownRow[]>([]);
   const [bottomTab, setBottomTab] = useState<BottomTabId>('quality');
   const [loading, setLoading] = useState(true);
+  const [cardsReady, setCardsReady] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -58,20 +59,16 @@ export function PublicDashboardPage({ siteId, token }: { siteId: string; token: 
     if (notFound) return;
     let alive = true;
     setLoading(true);
+    setCardsReady(false);
     Promise.all([
       api.publicOverview(siteId, token, period),
       api.publicTimeseries(siteId, token, activeMetric, period, interval),
-      api.publicBreakdown(siteId, token, 'page', period, 15),
-      api.publicBreakdown(siteId, token, 'country', period, 200),
-      api.publicBreakdown(siteId, token, 'device', period, 15),
     ])
-      .then(([ov, ts, pg, cn, dv]) => {
+      .then(([ov, ts]) => {
         if (!alive) return;
         setOverview(ov);
         setPoints(ts.points ?? []);
-        setPages(pg.rows ?? []);
-        setCountries(cn.rows ?? []);
-        setDevices(dv.rows ?? []);
+        setCardsReady(true);
       })
       .catch(() => {
         if (alive) setNotFound(true);
@@ -85,14 +82,34 @@ export function PublicDashboardPage({ siteId, token }: { siteId: string; token: 
   }, [siteId, token, period, interval, activeMetric, notFound]);
 
   useEffect(() => {
-    if (notFound) return;
+    if (notFound || !cardsReady) return;
+    let alive = true;
+    Promise.all([
+      api.publicBreakdown(siteId, token, 'page', period, 15),
+      api.publicBreakdown(siteId, token, 'country', period, 200),
+      api.publicBreakdown(siteId, token, 'device', period, 15),
+    ])
+      .then(([pg, cn, dv]) => {
+        if (!alive) return;
+        setPages(pg.rows ?? []);
+        setCountries(cn.rows ?? []);
+        setDevices(dv.rows ?? []);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [siteId, token, period, notFound, cardsReady]);
+
+  useEffect(() => {
+    if (notFound || !cardsReady) return;
     let alive = true;
     setSources([]);
     api.publicBreakdown(siteId, token, sourceTab, period, 15, sourceChannel)
       .then(res => { if (alive) setSources(res.rows ?? []); })
       .catch(() => { if (alive) setSources([]); });
     return () => { alive = false; };
-  }, [siteId, token, period, sourceTab, sourceChannel, notFound]);
+  }, [siteId, token, period, sourceTab, sourceChannel, notFound, cardsReady]);
 
   const allowedIntervals = useMemo(() => {
     if (period === 'today' || period === 'yesterday' || period === '24h') return ['hour'];

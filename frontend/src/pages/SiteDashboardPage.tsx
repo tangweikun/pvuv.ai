@@ -171,17 +171,26 @@ export function SiteDashboardPage({ siteId }: { siteId: string }) {
     };
   }, [siteId, online]);
 
-  // Fetch Overview + Timeseries + Goals
+  // Fetch Overview + Timeseries first; stagger the other cards so one load
+  // does not fire every D1 scan at once.
   const [refresh, setRefresh] = useState(0);
+  const [cardsReady, setCardsReady] = useState(false);
   useEffect(() => {
     if (online) return;
     let current = true;
+    setCardsReady(false);
     api.overview(siteId, period, filters).then(data => { if (current) setOverview(data); })
-      .catch(() => { if (current) setOverview(null); });
+      .catch(() => { if (current) setOverview(null); })
+      .finally(() => { if (current) setCardsReady(true); });
+    return () => { current = false; };
+  }, [siteId, period, filtersKey, refresh, online]);
+  useEffect(() => {
+    if (online || !cardsReady) return;
+    let current = true;
     api.breakdown(siteId, 'goal', period, 20, filters).then(data => { if (current) setGoalRows(data.rows); })
       .catch(() => { if (current) setGoalRows([]); });
     return () => { current = false; };
-  }, [siteId, period, filtersKey, refresh, online]);
+  }, [siteId, period, filtersKey, refresh, online, cardsReady]);
   useEffect(() => {
     if (online) return;
     let current = true;
@@ -195,7 +204,7 @@ export function SiteDashboardPage({ siteId }: { siteId: string }) {
 
   // Fetch Sources Card
   useEffect(() => {
-    if (online) return;
+    if (online || !cardsReady) return;
     let alive = true;
     setSourceLoading(true);
     setSourceRows([]);
@@ -213,11 +222,11 @@ export function SiteDashboardPage({ siteId }: { siteId: string }) {
     return () => {
       alive = false;
     };
-  }, [siteId, sourceDimension, referrerSource, period, filtersKey, online]);
+  }, [siteId, sourceDimension, referrerSource, period, filtersKey, online, cardsReady]);
 
   // Fetch Pages Card
   useEffect(() => {
-    if (online) return;
+    if (online || !cardsReady) return;
     let alive = true;
     setPageLoading(true);
     api
@@ -234,11 +243,11 @@ export function SiteDashboardPage({ siteId }: { siteId: string }) {
     return () => {
       alive = false;
     };
-  }, [siteId, pageTab, period, filtersKey, online]);
+  }, [siteId, pageTab, period, filtersKey, online, cardsReady]);
 
   // Fetch Locations Card (MAP uses country dim with limit 200 so choropleth has full coverage)
   useEffect(() => {
-    if (online) return;
+    if (online || !cardsReady) return;
     let alive = true;
     setGeoLoading(true);
     const dim = geoTab === 'map' ? 'country' : geoTab;
@@ -257,11 +266,11 @@ export function SiteDashboardPage({ siteId }: { siteId: string }) {
     return () => {
       alive = false;
     };
-  }, [siteId, geoTab, period, filtersKey, online]);
+  }, [siteId, geoTab, period, filtersKey, online, cardsReady]);
 
   // Fetch Devices Card
   useEffect(() => {
-    if (online) return;
+    if (online || !cardsReady) return;
     let alive = true;
     setDeviceLoading(true);
     api
@@ -278,7 +287,7 @@ export function SiteDashboardPage({ siteId }: { siteId: string }) {
     return () => {
       alive = false;
     };
-  }, [siteId, deviceTab, period, filtersKey, online]);
+  }, [siteId, deviceTab, period, filtersKey, online, cardsReady]);
 
   useEffect(() => {
     if (!online) return;

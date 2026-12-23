@@ -4,16 +4,21 @@ import {
   assembleVisit,
   CANDIDATE_LOOKBACK_SQL,
   canBreakdownFromSessions,
+  canUseRollupBreakdown,
   eventCountsAsVisit,
   eventScanBindCount,
+  eventScanBinds,
+  eventScanFrom,
   eventScanWhere,
   eventTableRange,
   hasEventLevelFilter,
   hasVisitPageFilter,
   LEGACY_TAB_SQL,
+  rollupPeriodDays,
   sessionCountsAsVisit,
   sessionIndexedEventFrom,
   sessionVisitCtes,
+  siteTsEventFrom,
   VISIT_EVENT_PREDICATE,
   visitEventPredicate,
   visitNoExpr,
@@ -58,6 +63,18 @@ describe('event vs session breakdown plans', () => {
     assert.equal(canBreakdownFromSessions('source', [{ dim: 'page' }]), false);
     assert.equal(canBreakdownFromSessions('page', []), false);
     assert.equal(canBreakdownFromSessions('browser', []), false);
+  });
+
+  it('uses rollups only for unfiltered page and source', () => {
+    assert.equal(canUseRollupBreakdown('page', []), true);
+    assert.equal(canUseRollupBreakdown('source', []), true);
+    assert.equal(canUseRollupBreakdown('page', [{ dim: 'source' }]), false);
+    assert.equal(canUseRollupBreakdown('source', [{ dim: 'page' }]), false);
+    assert.equal(canUseRollupBreakdown('country', []), false);
+    assert.equal(canUseRollupBreakdown('browser', []), false);
+    assert.equal(canUseRollupBreakdown('overview' as string, []), false);
+    assert.equal(rollupPeriodDays('2026-12-23', '2026-12-23'), 1);
+    assert.equal(rollupPeriodDays('2026-12-22', '2026-12-23'), 2);
   });
 
   it('builds visit CTEs from ordinary events without tab reconstruction', () => {
@@ -133,14 +150,31 @@ describe('event vs session breakdown plans', () => {
     assert.match(LEGACY_TAB_SQL, /LIMIT 1/);
   });
 
-  it('reads candidate events from session start via the session_id index, not from epoch or period start', () => {
-    assert.equal(eventScanWhere('session-history'), 't.ts<=? AND t.ts>=c.started_at');
-    assert.equal(eventScanBindCount('session-history'), 1);
-    assert.equal(eventScanWhere('period'), 't.ts<=? AND t.ts>=?');
+  it('walks period and session-history by site_id+ts, and keeps the session_id index for tab reconstruction', () => {
+    assert.equal(eventScanWhere('session-history'), 't.site_id=? AND t.ts>=? AND t.ts<?');
+    assert.equal(eventScanBindCount('session-history'), 3);
+    assert.equal(eventScanWhere('period'), 't.site_id=? AND t.ts>=? AND t.ts<?');
+    assert.equal(eventScanBindCount('period'), 3);
     assert.equal(eventScanWhere('unbounded'), 't.ts<=?');
-    const join = sessionIndexedEventFrom('events_202612');
-    assert.match(join, /INDEXED BY idx_ev202612_session/);
-    assert.match(join, /t\.session_id=c\.session_id/);
+    assert.equal(eventScanBindCount('unbounded'), 1);
+    assert.deepEqual(
+      eventScanBinds('period', { siteId: 's', now: 9, rangeStart: 1, rangeEnd: 5 }),
+      ['s', 1, 5],
+    );
+    assert.deepEqual(
+      eventScanBinds('unbounded', { siteId: 's', now: 9, rangeStart: 1, rangeEnd: 5 }),
+      [9],
+    );
+    const siteTs = siteTsEventFrom('events_202612', false);
+    assert.match(siteTs, /INDEXED BY idx_ev202612_site_ts/);
+    assert.doesNotMatch(siteTs, /candidates/);
+    const joined = eventScanFrom('events_202612', 'session-history', true);
+    assert.match(joined, /INDEXED BY idx_ev202612_site_ts/);
+    assert.match(joined, /INNER JOIN candidates c/);
+    assert.doesNotMatch(joined, /idx_ev202612_session/);
+    const tabs = eventScanFrom('events_202612', 'unbounded', true);
+    assert.equal(tabs, sessionIndexedEventFrom('events_202612'));
+    assert.match(tabs, /INDEXED BY idx_ev202612_session/);
     assert.match(CANDIDATE_LOOKBACK_SQL, /MIN\(started_at\)/);
     assert.doesNotMatch(CANDIDATE_LOOKBACK_SQL, /events_/);
     const periodStart = Date.parse('2026-12-23T00:00:00Z');

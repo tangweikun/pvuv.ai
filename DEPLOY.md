@@ -204,6 +204,14 @@ wrangler or from application code. After it is on, those reads can land on a
 replica; ingest/consumer writes and auth (`/api/me`, token `last_used_at`)
 still use the primary binding.
 
+Unfiltered page and source cards read the existing hourly rollups when every
+local day in the period already has a `rollup_site_daily` row. No new
+migration and no cron change. If today's site rollup row is missing (before
+the first `:05` run after midnight, or a site with no event partition yet),
+those cards fall back to a live `idx_ev*_site_ts` scan. Overview, hourly
+timeseries, country, browser, and any filtered query always use that live
+path. Today's rollup page/source figures can lag by up to about an hour.
+
 Then deploy the workers that serve the dashboard:
 
 ```bash

@@ -72,6 +72,25 @@ function seed(): DatabaseSync {
       revenue_usd REAL, revenue REAL, currency TEXT
     );
     CREATE INDEX idx_ev202612_session ON events_202612(session_id);
+    CREATE INDEX idx_ev202612_site_ts ON events_202612(site_id, ts);
+    CREATE TABLE rollup_site_daily (
+      site_id TEXT, day TEXT, pv INTEGER DEFAULT 0, uv INTEGER DEFAULT 0,
+      sessions INTEGER DEFAULT 0, PRIMARY KEY (site_id, day)
+    );
+    CREATE TABLE rollup_page_daily (
+      site_id TEXT, day TEXT, hostname TEXT, path TEXT,
+      pv INTEGER DEFAULT 0, uv INTEGER DEFAULT 0, sessions INTEGER DEFAULT 0,
+      bounces INTEGER DEFAULT 0, total_duration_ms INTEGER DEFAULT 0,
+      pv_clean INTEGER DEFAULT 0, uv_clean INTEGER DEFAULT 0,
+      PRIMARY KEY (site_id, day, hostname, path)
+    );
+    CREATE TABLE rollup_source_daily (
+      site_id TEXT, day TEXT, source TEXT, medium TEXT, campaign TEXT,
+      pv INTEGER DEFAULT 0, uv INTEGER DEFAULT 0, sessions INTEGER DEFAULT 0,
+      conversions INTEGER DEFAULT 0, revenue_usd REAL DEFAULT 0,
+      pv_clean INTEGER DEFAULT 0, uv_clean INTEGER DEFAULT 0,
+      PRIMARY KEY (site_id, day, source, medium, campaign)
+    );
   `);
   const sess = db.prepare(`
     INSERT INTO sessions (
@@ -130,26 +149,79 @@ type LegacyReport = {
 };
 
 let legacy: LegacyReport;
-let legacyDir: string;
+let deployed: LegacyReport;
+const legacyDirs: string[] = [];
 
-before(async () => {
-  const src = execFileSync('git', ['show', '5e099df:workers/api/src/plausible-report.ts'], { encoding: 'utf8' });
+async function loadReport(sha: string, withOpt: boolean): Promise<LegacyReport> {
+  const dir = mkdtempSync(join(tmpdir(), `pvuv-${sha.slice(0, 7)}-`));
+  legacyDirs.push(dir);
+  if (withOpt) {
+    writeFileSync(
+      join(dir, 'dashboard-opt.ts'),
+      execFileSync('git', ['show', `${sha}:workers/api/src/dashboard-opt.ts`], { encoding: 'utf8' }),
+    );
+  }
+  const src = execFileSync('git', ['show', `${sha}:workers/api/src/plausible-report.ts`], { encoding: 'utf8' });
   const rewritten = src
     .replace("from './queries'", "from '/workspace/workers/api/src/queries.ts'")
     .replace("from '../../../shared/ids'", "from '/workspace/shared/ids.ts'")
     .replace("from '../../../shared/events'", "from '/workspace/shared/events.ts'")
     .replace("from '../../../shared/tz'", "from '/workspace/shared/tz.ts'");
-  legacyDir = mkdtempSync(join(tmpdir(), 'pvuv-legacy-'));
-  const file = join(legacyDir, 'plausible-report-5e099df.ts');
-  writeFileSync(file, rewritten);
-  legacy = await import(pathToFileURL(file).href) as LegacyReport;
+  writeFileSync(join(dir, 'plausible-report.ts'), rewritten);
+  return await import(pathToFileURL(join(dir, 'plausible-report.ts')).href) as LegacyReport;
+}
+
+before(async () => {
+  legacy = await loadReport('5e099df', false);
+  deployed = await loadReport('4689980c6c7e1ea652c1c9f335283ae3cca5492e', true);
 });
 
 after(() => {
-  if (legacyDir) rmSync(legacyDir, { recursive: true, force: true });
+  for (const dir of legacyDirs) rmSync(dir, { recursive: true, force: true });
 });
 
+function liveCases(d1: D1Database) {
+  const total = reportBuckets(dayPeriod, 'total');
+  const hours = reportBuckets(dayPeriod, 'hour');
+  return [
+    { name: 'unfiltered overview', run: (mod: LegacyReport) => mod.reportMetrics(d1, SITE, dayPeriod, total, []) },
+    { name: 'hourly overview', run: (mod: LegacyReport) => mod.reportMetrics(d1, SITE, dayPeriod, hours, []) },
+    { name: 'overview entry_page=/pre', run: (mod: LegacyReport) => mod.reportMetrics(d1, SITE, dayPeriod, total, [filter('entry_page', '/pre')]) },
+    { name: 'overview exit_page=/c', run: (mod: LegacyReport) => mod.reportMetrics(d1, SITE, dayPeriod, total, [filter('exit_page', '/c')]) },
+    { name: 'source breakdown entry_page=/landing', run: (mod: LegacyReport) => mod.reportBreakdown(d1, SITE, 'source', dayPeriod, 10, [filter('entry_page', '/landing')]) },
+    { name: 'unfiltered source', run: (mod: LegacyReport) => mod.reportBreakdown(d1, SITE, 'source', dayPeriod, 10, []) },
+    { name: 'unfiltered country', run: (mod: LegacyReport) => mod.reportBreakdown(d1, SITE, 'country', dayPeriod, 10, []) },
+    { name: 'unfiltered page', run: (mod: LegacyReport) => mod.reportBreakdown(d1, SITE, 'page', dayPeriod, 10, []) },
+    { name: 'unfiltered browser', run: (mod: LegacyReport) => mod.reportBreakdown(d1, SITE, 'browser', dayPeriod, 10, []) },
+    { name: 'entry_page breakdown', run: (mod: LegacyReport) => mod.reportBreakdown(d1, SITE, 'entry_page', dayPeriod, 10, []) },
+    { name: 'exit_page breakdown', run: (mod: LegacyReport) => mod.reportBreakdown(d1, SITE, 'exit_page', dayPeriod, 10, []) },
+  ];
+}
+
+function assertSameReport(name: string, got: unknown, want: unknown) {
+  if (Array.isArray(got) && got[0] && 'slot' in (got[0] as object)) {
+    assert.deepEqual(overview(got as Parameters<typeof overview>[0]), overview(want as Parameters<typeof overview>[0]), name);
+  } else {
+    assert.deepEqual(breakdown(got as Parameters<typeof breakdown>[0]), breakdown(want as Parameters<typeof breakdown>[0]), name);
+  }
+}
+
 describe('generated report SQL on node:sqlite', () => {
+  it('scans period and session-history via site_ts instead of the session_id index', async () => {
+    const d1 = sqliteD1(seed());
+    const periodScan = await reportInput(d1, SITE, dayPeriod, [], false);
+    assert.ok(periodScan);
+    assert.match(periodScan.sql, /INDEXED BY idx_ev202612_site_ts/);
+    assert.doesNotMatch(periodScan.sql, /idx_ev202612_session/);
+    assert.match(periodScan.sql, /t\.site_id=\? AND t\.ts>=\? AND t\.ts<\?/);
+
+    const visitScan = await reportInput(d1, SITE, dayPeriod, [], true);
+    assert.ok(visitScan);
+    assert.match(visitScan.sql, /INDEXED BY idx_ev202612_site_ts/);
+    assert.match(visitScan.sql, /INNER JOIN candidates c/);
+    assert.doesNotMatch(visitScan.sql, /idx_ev202612_session/);
+  });
+
   it('runs overview and breakdowns with entry_page/exit_page filters', async () => {
     const d1 = sqliteD1(seed());
     const buckets = reportBuckets(dayPeriod, 'total');
@@ -175,54 +247,81 @@ describe('generated report SQL on node:sqlite', () => {
     assert.ok(exits.some((r) => r.key === '/c'));
   });
 
-  it('matches 5e099df for crossing-period visits and entry/exit filters', async () => {
+  it('matches 5e099df and 4689980 for the same live inputs', async () => {
     const d1 = sqliteD1(seed());
-    const total = reportBuckets(dayPeriod, 'total');
-    const hours = reportBuckets(dayPeriod, 'hour');
-
-    const cases: { name: string; run: (mod: LegacyReport) => Promise<unknown> }[] = [
-      {
-        name: 'unfiltered overview',
-        run: (mod) => mod.reportMetrics(d1, SITE, dayPeriod, total, []),
-      },
-      {
-        name: 'hourly overview',
-        run: (mod) => mod.reportMetrics(d1, SITE, dayPeriod, hours, []),
-      },
-      {
-        name: 'overview entry_page=/pre',
-        run: (mod) => mod.reportMetrics(d1, SITE, dayPeriod, total, [filter('entry_page', '/pre')]),
-      },
-      {
-        name: 'overview exit_page=/c',
-        run: (mod) => mod.reportMetrics(d1, SITE, dayPeriod, total, [filter('exit_page', '/c')]),
-      },
-      {
-        name: 'source breakdown entry_page=/landing',
-        run: (mod) => mod.reportBreakdown(d1, SITE, 'source', dayPeriod, 10, [filter('entry_page', '/landing')]),
-      },
-      {
-        name: 'entry_page breakdown',
-        run: (mod) => mod.reportBreakdown(d1, SITE, 'entry_page', dayPeriod, 10, []),
-      },
-      {
-        name: 'exit_page breakdown',
-        run: (mod) => mod.reportBreakdown(d1, SITE, 'exit_page', dayPeriod, 10, []),
-      },
-    ];
-
     const current: LegacyReport = { reportMetrics, reportBreakdown };
-    for (const c of cases) {
+    for (const c of liveCases(d1)) {
       const got = await c.run(current);
-      const want = await c.run(legacy);
-      if (Array.isArray(got) && got[0] && 'slot' in (got[0] as object)) {
-        assert.deepEqual(overview(got as Parameters<typeof overview>[0]), overview(want as Parameters<typeof overview>[0]), c.name);
-      } else {
-        assert.deepEqual(breakdown(got as Parameters<typeof breakdown>[0]), breakdown(want as Parameters<typeof breakdown>[0]), c.name);
-      }
+      assertSameReport(`${c.name} vs 5e099df`, got, await c.run(legacy));
+      assertSameReport(`${c.name} vs 4689980`, got, await c.run(deployed));
     }
 
-    const hourly = overview(await reportMetrics(d1, SITE, dayPeriod, hours, []));
+    const hourly = overview(await reportMetrics(d1, SITE, dayPeriod, reportBuckets(dayPeriod, 'hour'), []));
     assert.equal(hourly[0].visits, 2);
+  });
+
+  it('serves unfiltered page and source from rollups when every local day is covered', async () => {
+    const sqlite = seed();
+    sqlite.prepare(`
+      INSERT INTO rollup_site_daily (site_id, day, pv, uv, sessions) VALUES (?, ?, 1, 1, 1)
+    `).run(SITE, '2026-12-23');
+    sqlite.prepare(`
+      INSERT INTO rollup_page_daily
+        (site_id, day, hostname, path, pv, uv, sessions, bounces, total_duration_ms, pv_clean, uv_clean)
+      VALUES (?, ?, 'ex.com', '/rolled', 10, 9, 8, 1, 5000, 7, 6)
+    `).run(SITE, '2026-12-23');
+    sqlite.prepare(`
+      INSERT INTO rollup_source_daily
+        (site_id, day, source, medium, campaign, pv, uv, sessions, conversions, revenue_usd, pv_clean, uv_clean)
+      VALUES (?, ?, 'newsletter', '', '', 4, 3, 2, 0, 0, 4, 3)
+    `).run(SITE, '2026-12-23');
+    const d1 = sqliteD1(sqlite);
+
+    const pages = await reportBreakdown(d1, SITE, 'page', dayPeriod, 10, []);
+    assert.deepEqual(breakdown(pages), [{ key: '/rolled', uv: 6, pv: 7, visits: 8 }]);
+    assert.equal(pages[0].path, '/rolled');
+    assert.equal(pages[0].pv_clean, 7);
+    assert.equal(pages[0].uv_clean, 6);
+
+    const sources = await reportBreakdown(d1, SITE, 'source', dayPeriod, 10, []);
+    assert.deepEqual(breakdown(sources), [{ key: 'newsletter', uv: 3, pv: 4, visits: 2 }]);
+  });
+
+  it('falls back to the live scan when a rollup day is missing or a filter is present', async () => {
+    const sqlite = seed();
+    sqlite.prepare(`
+      INSERT INTO rollup_page_daily
+        (site_id, day, hostname, path, pv, uv, sessions, bounces, total_duration_ms, pv_clean, uv_clean)
+      VALUES (?, ?, 'ex.com', '/rolled', 10, 9, 8, 1, 5000, 7, 6)
+    `).run(SITE, '2026-12-23');
+    sqlite.prepare(`
+      INSERT INTO rollup_source_daily
+        (site_id, day, source, medium, campaign, pv, uv, sessions, conversions, revenue_usd, pv_clean, uv_clean)
+      VALUES (?, ?, 'newsletter', '', '', 4, 3, 2, 0, 0, 4, 3)
+    `).run(SITE, '2026-12-23');
+    const d1 = sqliteD1(sqlite);
+
+    const missingPages = await reportBreakdown(d1, SITE, 'page', dayPeriod, 10, []);
+    assert.equal(missingPages.some((r) => r.key === '/rolled'), false);
+    assertSameReport('page without site rollup', missingPages, await deployed.reportBreakdown(d1, SITE, 'page', dayPeriod, 10, []));
+
+    sqlite.prepare(`
+      INSERT INTO rollup_site_daily (site_id, day, pv, uv, sessions) VALUES (?, ?, 1, 1, 1)
+    `).run(SITE, '2026-12-23');
+    const filtered = await reportBreakdown(d1, SITE, 'page', dayPeriod, 10, [filter('source', 'twitter')]);
+    assert.equal(filtered.some((r) => r.key === '/rolled'), false);
+    assertSameReport(
+      'page with source filter',
+      filtered,
+      await deployed.reportBreakdown(d1, SITE, 'page', dayPeriod, 10, [filter('source', 'twitter')]),
+    );
+
+    const filteredSource = await reportBreakdown(d1, SITE, 'source', dayPeriod, 10, [filter('entry_page', '/landing')]);
+    assert.equal(filteredSource.some((r) => r.key === 'newsletter'), false);
+    assertSameReport(
+      'source with entry_page filter',
+      filteredSource,
+      await deployed.reportBreakdown(d1, SITE, 'source', dayPeriod, 10, [filter('entry_page', '/landing')]),
+    );
   });
 });

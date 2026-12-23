@@ -3,8 +3,9 @@ import { RESERVED_EVENTS_SQL } from '../../../shared/events';
 import { addDays, dayStr, localMidnightUtc, localYMD, tzOffsetMs, weekdayMon0 } from '../../../shared/tz';
 import { type Period, type Filter, eventTables, ApiError } from './queries';
 import {
-  CANDIDATE_LOOKBACK_SQL, canBreakdownFromSessions, eventScanWhere, eventTableRange, LEGACY_TAB_SQL,
-  sessionIndexedEventFrom, sessionVisitCtes, visitEventPredicate, visitNoExpr, type EventScanWindow,
+  CANDIDATE_LOOKBACK_SQL, canBreakdownFromSessions, canUseRollupBreakdown, eventScanBinds,
+  eventScanFrom, eventScanWhere, eventTableRange, LEGACY_TAB_SQL, rollupPeriodDays,
+  sessionVisitCtes, visitEventPredicate, visitNoExpr, type EventScanWindow,
 } from './dashboard-opt';
 
 export interface ReportBucket {
@@ -191,9 +192,10 @@ async function minCandidateStartedAt(
 
 // Keep reconstructing visits from ordinary events before filtering for a page
 // or a goal. A hidden event still determines the visit's duration and bounce.
-// Sites without leftover tab sessions skip the epoch-wide scan: events are
-// still loaded for each candidate from that session's start (session_id index),
-// so first/last, pageviews, and entry/exit match the old visit.
+// Sites without leftover tab sessions skip the epoch-wide scan. Period and
+// session-history walks use idx_ev*_site_ts (site_id, ts) so a dashboard load
+// does not probe each candidate through the session_id-only index. Tab
+// reconstruction still uses that session index because the range is unbounded.
 export async function reportInput(db: D1Database, siteId: string, period: Period, filters: Filter[], reconstruct = true) {
   const stop = Math.min(period.endTs, period.now + 1);
   if (stop <= period.startTs) return null;
@@ -217,13 +219,16 @@ export async function reportInput(db: D1Database, siteId: string, period: Period
   const goals = filters.filter(f => f.dim === 'goal');
   const goalBinds: unknown[] = [];
   const goalFilters = clauses(goals, {goal: 'e.event'}, goalBinds);
+  const joinCandidates = scan !== 'period' || sessionFilters.length > 0;
   const where = eventScanWhere(scan);
-  const tableBinds = scan === 'period' ? [period.now, period.startTs] : [period.now];
+  const tableBinds = eventScanBinds(scan, {
+    siteId, now: period.now, rangeStart: range.start, rangeEnd: range.end,
+  });
   const base = tables.map(table => `
     SELECT t.id,t.site_id,t.visitor_id,t.session_id,t.ts,t.event,t.path,t.hostname,t.duration_ms,t.scroll_depth,
            t.verdict,t.browser,t.os,t.region,t.city,t.utm_source,t.utm_term,t.utm_content,
            t.ft_source,t.ft_medium,t.ft_campaign,t.revenue_usd,t.revenue,t.currency
-    ${sessionIndexedEventFrom(table)}
+    ${eventScanFrom(table, scan, joinCandidates)}
     WHERE ${where}`).join(' UNION ALL ');
   const visitSql = !needVisits ? ''
     : splitTabs ? legacyTabCtes(visitFilters)
@@ -379,7 +384,8 @@ function mapBreakdownRows(
  * Source/country/device (and the other session-keyed dims) without an event
  * filter: pageviews/visitors still come from period events so the counts stay
  * period-clipped. Visit span, bounce and duration use each candidate's
- * ordinary events from session start (session_id index), same as overview.
+ * ordinary events from session start, same as overview. The event walk uses
+ * idx_ev*_site_ts over [MIN(started_at), now], not the session_id index.
  */
 async function sessionDimensionBreakdown(
   db: D1Database, siteId: string, dim: string, period: Period, limit: number, filters: Filter[],
@@ -397,9 +403,12 @@ async function sessionDimensionBreakdown(
   const sessionFilters = clauses(filters, sessionDimensions, sv);
   const key = groupedDimensions[dim];
   const inVisit = 'EXISTS (SELECT 1 FROM visit_sessions v WHERE v.session_id=c.session_id)';
+  const tableBinds = eventScanBinds('session-history', {
+    siteId, now: period.now, rangeStart: range.start, rangeEnd: range.end,
+  });
   const base = tables.map(table => `
     SELECT t.visitor_id,t.session_id,t.ts,t.event,t.verdict,t.revenue,t.revenue_usd,t.currency
-    ${sessionIndexedEventFrom(table)}
+    ${eventScanFrom(table, 'session-history', true)}
     WHERE ${eventScanWhere('session-history')} AND ${visitEventPredicate('t')}`).join(' UNION ALL ');
   const result = await db.prepare(`
     WITH candidates AS MATERIALIZED (
@@ -453,11 +462,67 @@ async function sessionDimensionBreakdown(
     ORDER BY e.uv DESC, e.pv DESC,e.key LIMIT ?
   `).bind(
     siteId, period.startTs, stop, ...sv,
-    ...tables.flatMap(() => [period.now]),
+    ...tables.flatMap(() => tableBinds),
     period.startTs, stop, stop, period.startTs,
     stop, period.startTs, limit,
   ).all<BreakdownRaw>();
   return mapBreakdownRows(dim, result.results, false);
+}
+
+const ROLLUP_COVERAGE_SQL =
+  'SELECT COUNT(*) AS n FROM rollup_site_daily WHERE site_id=? AND day BETWEEN ? AND ?';
+
+/**
+ * Unfiltered page/source from hourly rollups. uv/pv are the non-bot pageview
+ * buckets (pv_clean/uv_clean). Overview and hourly series cannot use
+ * rollup_site_daily: that table has no non-bot UV and no hourly buckets.
+ * Returns null when a local day is missing so the caller scans events.
+ */
+async function rollupDimensionBreakdown(
+  db: D1Database, siteId: string, dim: string, period: Period, limit: number,
+) {
+  const days = rollupPeriodDays(period.start, period.end);
+  if (days <= 0) return null;
+  const covered = await db.prepare(ROLLUP_COVERAGE_SQL)
+    .bind(siteId, period.start, period.end).first<{ n: number }>();
+  if (!covered || (covered.n ?? 0) < days) return null;
+  if (dim === 'page') {
+    const result = await db.prepare(`
+      SELECT path AS key,
+        COALESCE(SUM(uv_clean),0) AS uv, COALESCE(SUM(pv_clean),0) AS pv,
+        COALESCE(SUM(pv_clean),0) AS events, COALESCE(SUM(pv_clean),0) AS pv_clean,
+        COALESCE(SUM(uv_clean),0) AS uv_clean, COALESCE(SUM(sessions),0) AS visits,
+        COALESCE(SUM(bounces),0) AS bounces, COALESCE(SUM(sessions),0) AS bounce_sessions,
+        ROUND(SUM(total_duration_ms)/1000.0 / NULLIF(SUM(sessions),0)) AS visit_duration,
+        COALESCE(SUM(total_duration_ms),0) AS total_duration_ms,
+        ROUND(SUM(total_duration_ms)/1000.0 / NULLIF(SUM(sessions),0)) AS time_on_page,
+        NULL AS scroll_depth,
+        SUM(SUM(uv_clean)) OVER () AS denominator,
+        COALESCE(SUM(uv_clean),0) AS group_denominator
+      FROM rollup_page_daily
+      WHERE site_id=? AND day BETWEEN ? AND ? AND path IS NOT NULL AND path<>''
+      GROUP BY path
+      ORDER BY uv DESC, pv DESC, key LIMIT ?
+    `).bind(siteId, period.start, period.end, limit).all<BreakdownRaw>();
+    return mapBreakdownRows('page', result.results, false);
+  }
+  if (dim === 'source') {
+    const result = await db.prepare(`
+      SELECT source AS key,
+        COALESCE(SUM(uv_clean),0) AS uv, COALESCE(SUM(pv_clean),0) AS pv,
+        COALESCE(SUM(pv_clean),0) AS events, COALESCE(SUM(pv_clean),0) AS pv_clean,
+        COALESCE(SUM(uv_clean),0) AS uv_clean, COALESCE(SUM(sessions),0) AS visits,
+        NULL AS bounces, NULL AS bounce_sessions, NULL AS visit_duration,
+        SUM(SUM(uv_clean)) OVER () AS denominator,
+        COALESCE(SUM(uv_clean),0) AS group_denominator
+      FROM rollup_source_daily
+      WHERE site_id=? AND day BETWEEN ? AND ? AND source IS NOT NULL AND source<>''
+      GROUP BY source
+      ORDER BY uv DESC, pv DESC, key LIMIT ?
+    `).bind(siteId, period.start, period.end, limit).all<BreakdownRaw>();
+    return mapBreakdownRows('source', result.results, false);
+  }
+  return null;
 }
 
 /** Dimension rows use the same activity and filters as the headline. */
@@ -468,7 +533,14 @@ export async function reportBreakdown(
   const isEntryExit = dim === 'entry_page' || dim === 'exit_page';
   const isExit = dim === 'exit_page';
   const includeVisits = isPages || isEntryExit || ['source','channel','referrer','utm_campaign','utm_medium','country','device'].includes(dim);
-  if (canBreakdownFromSessions(dim, filters) && !(await siteNeedsTabReconstruction(db, siteId))) {
+  const maybeRollup = canUseRollupBreakdown(dim, filters);
+  const maybeSession = canBreakdownFromSessions(dim, filters);
+  const splitTabs = (maybeRollup || maybeSession) && await siteNeedsTabReconstruction(db, siteId);
+  if (!splitTabs && maybeRollup) {
+    const rolled = await rollupDimensionBreakdown(db, siteId, dim, period, limit);
+    if (rolled) return rolled;
+  }
+  if (maybeSession && !splitTabs) {
     return sessionDimensionBreakdown(db, siteId, dim, period, limit, filters);
   }
   const input = await reportInput(db, siteId, period, filters, includeVisits);

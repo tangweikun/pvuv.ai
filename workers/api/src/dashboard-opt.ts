@@ -66,20 +66,32 @@ export function canBreakdownFromSessions(dim: string, filters: { dim: string }[]
 
 /**
  * How far back to read events for candidate sessions.
- * - unbounded: leftover tab reconstruction (all months through the period)
- * - session-history: this session's start via idx_ev*_session (not epoch)
- * - period: in-period events only (no visit reconstruction)
+ * - unbounded: leftover tab reconstruction (session_id index, all months)
+ * - session-history: overlapping sessions from MIN(started_at) through now,
+ *   walked by idx_ev*_site_ts then joined to candidates
+ * - period: in-period events only via idx_ev*_site_ts (no visit reconstruction)
+ *
+ * Period and session-history must not use idx_ev*_session: that index is only
+ * (session_id), so a join of every overlapping session reads that session's
+ * full event history (pulses included) and then applies the time filter.
  */
 export type EventScanWindow = 'unbounded' | 'session-history' | 'period';
 
 export function eventScanWhere(window: EventScanWindow): string {
   if (window === 'unbounded') return 't.ts<=?';
-  if (window === 'session-history') return 't.ts<=? AND t.ts>=c.started_at';
-  return 't.ts<=? AND t.ts>=?';
+  return 't.site_id=? AND t.ts>=? AND t.ts<?';
 }
 
 export function eventScanBindCount(window: EventScanWindow): number {
-  return window === 'period' ? 2 : 1;
+  return window === 'unbounded' ? 1 : 3;
+}
+
+export function eventScanBinds(
+  window: EventScanWindow,
+  args: { siteId: string; now: number; rangeStart: number; rangeEnd: number },
+): unknown[] {
+  if (window === 'unbounded') return [args.now];
+  return [args.siteId, args.rangeStart, args.rangeEnd];
 }
 
 /** Months to UNION for a scan. session-history starts at MIN(candidates.started_at), not 0. */
@@ -96,9 +108,39 @@ export function eventTableRange(
 export const CANDIDATE_LOOKBACK_SQL =
   'SELECT MIN(started_at) AS lo FROM sessions WHERE site_id=? AND last_active_at>=? AND started_at<?';
 
+/** Tab reconstruction only: probe each candidate via (session_id). */
 export function sessionIndexedEventFrom(table: string): string {
   return `FROM candidates c CROSS JOIN ${table} t INDEXED BY idx_ev${table.slice(7)}_session
        ON t.session_id=c.session_id AND t.site_id=c.site_id`;
+}
+
+export function siteTsEventFrom(table: string, joinCandidates: boolean): string {
+  const join = joinCandidates
+    ? ' INNER JOIN candidates c ON t.session_id=c.session_id AND t.site_id=c.site_id'
+    : '';
+  return `FROM ${table} t INDEXED BY idx_ev${table.slice(7)}_site_ts${join}`;
+}
+
+export function eventScanFrom(
+  table: string, window: EventScanWindow, joinCandidates: boolean,
+): string {
+  if (window === 'unbounded') return sessionIndexedEventFrom(table);
+  return siteTsEventFrom(table, joinCandidates);
+}
+
+/** Unfiltered page/source can use hourly rollups when every local day is covered. */
+export const ROLLUP_BREAKDOWN_DIMS = new Set(['page', 'source']);
+
+export function canUseRollupBreakdown(dim: string, filters: { dim: string }[]): boolean {
+  return ROLLUP_BREAKDOWN_DIMS.has(dim) && filters.length === 0;
+}
+
+/** Inclusive calendar-day count for YYYY-MM-DD period bounds. */
+export function rollupPeriodDays(start: string, end: string): number {
+  const a = Date.parse(`${start}T00:00:00Z`);
+  const b = Date.parse(`${end}T00:00:00Z`);
+  if (!Number.isFinite(a) || !Number.isFinite(b) || b < a) return 0;
+  return Math.round((b - a) / 86400e3) + 1;
 }
 
 export interface VisitEvent {
