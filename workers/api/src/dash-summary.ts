@@ -9,15 +9,23 @@
  */
 
 import { monthSuffix, eventsTableName, RESERVED_EVENTS_SQL } from '../../../shared/events';
-import { tzOffsetMs } from '../../../shared/tz';
+import { SESSION_MAX_SPAN_MS } from '../../../shared/ids';
+import { localDaySpan, localYMD, tzOffsetMs } from '../../../shared/tz';
 import { visitEventPredicate } from './dashboard-opt';
 import type { Period } from './queries';
 import type { ReportBucket, ReportRow } from './plausible-report';
 
 export const HOUR_MS = 3_600_000;
 export const COVER_HOURS = 25;
-export const MAX_HOURS_PER_RUN = 6;
+/** Closed hours of the current local day, plus previous+current, in one run. */
+export const MAX_HOURS_PER_RUN = 24;
+/** Older gaps (the 25h window behind today) after today is filled. */
+export const MAX_OLDER_HOURS_PER_RUN = 6;
 export const RETENTION_MS = 40 * 86_400_000;
+/** After an hour closes, the next :05 cron should rewrite it. Until then (and
+ *  a short grace) coverage still serves the in-hour write. Past the grace a
+ *  closed hour with updated_at < hour_end is treated as missing. */
+export const SETTLE_GRACE_MS = 10 * 60 * 1000;
 
 const ELIGIBLE = visitEventPredicate('e');
 const CONVERSION = `e.event NOT IN (${RESERVED_EVENTS_SQL},'engagement')`;
@@ -143,6 +151,25 @@ const ENTRY_DIMS: DimSpec[] = [
 
 const ALL_DIMS = [...EVENT_DIMS, ...SESSION_DIMS, ...ENTRY_DIMS];
 
+export const DASH_DIM_HOUR_DELETE_SQL =
+  'DELETE FROM dash_dim_hour INDEXED BY idx_dash_dim_hour_site_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<=?';
+export const DASH_DIM_UV_DELETE_SQL =
+  'DELETE FROM dash_dim_uv INDEXED BY idx_dash_dim_uv_site_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<=?';
+export const DASH_VISIT_SPAN_SQL =
+  'SELECT first, last, pv FROM dash_visit WHERE site_id=? AND last>=? AND last<? AND first<?';
+export const DASH_SITE_HOUR_RANGE_SQL =
+  'SELECT hour_ts, visits, single_page, bounce_n, bounce_sum, duration_n, duration_sum FROM dash_site_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<?';
+
+function dimUnpivotJson(): string {
+  const pairs = [...EVENT_DIMS, ...SESSION_DIMS].map((spec) => {
+    if (spec.dim === 'goal') {
+      return `json_array('goal', CASE WHEN ${CONVERSION} THEN e.event END)`;
+    }
+    return `json_array('${spec.dim}', ${spec.keySql})`;
+  });
+  return `json_array(${pairs.join(',')})`;
+}
+
 export function coverageHours(startTs: number, stop: number, now: number, tz: string): number[] {
   const current = localHourStart(now, tz);
   const first = localHourStart(startTs, tz);
@@ -153,8 +180,23 @@ export function coverageHours(startTs: number, stop: number, now: number, tz: st
     .filter((h) => skipLeading == null || h !== skipLeading);
 }
 
-export function pickRebuildHours(now: number, tz: string, present: Set<number>): number[] {
+export function hourIsSettled(hourTs: number, updatedAt: number | undefined, now: number, tz: string): boolean {
+  if (updatedAt == null) return false;
+  const end = localHourEnd(hourTs, tz);
+  if (end > now) return true;
+  if (updatedAt >= end) return true;
+  return now < end + SETTLE_GRACE_MS;
+}
+
+function isFilled(h: number, now: number, tz: string, present: Set<number> | Map<number, number>): boolean {
+  if (present instanceof Map) return hourIsSettled(h, present.get(h), now, tz);
+  return present.has(h);
+}
+
+export function pickRebuildHours(now: number, tz: string, present: Set<number> | Map<number, number>): number[] {
   const current = localHourStart(now, tz);
+  const ymd = localYMD(now, tz);
+  const todayStart = localDaySpan(tz, ymd.y, ymd.m0, ymd.d).startTs;
   const window: number[] = [];
   let h = localHourStart(now - COVER_HOURS * HOUR_MS, tz);
   for (let i = 0; i < 200 && h <= current; i++) {
@@ -165,8 +207,12 @@ export function pickRebuildHours(now: number, tz: string, present: Set<number>):
   }
   const prev = window.filter((x) => x < current).at(-1);
   const must = [prev, current].filter((x): x is number => x != null);
-  const missing = window.filter((x) => !must.includes(x) && !present.has(x));
-  const extra = missing.slice(-(MAX_HOURS_PER_RUN - must.length));
+  const missing = window.filter((x) => !must.includes(x) && !isFilled(x, now, tz, present));
+  const todayMissing = missing.filter((x) => x >= todayStart);
+  const olderMissing = missing.filter((x) => x < todayStart);
+  const extra = todayMissing.length
+    ? todayMissing.slice(-(MAX_HOURS_PER_RUN - must.length))
+    : olderMissing.slice(-MAX_OLDER_HOURS_PER_RUN);
   return [...new Set([...must, ...extra])].sort((a, b) => a - b);
 }
 
@@ -189,17 +235,49 @@ export function contiguousRanges(hours: number[], tz: string): { from: number; t
   return ranges;
 }
 
+/** One cron may pick a full local day; rewrite in 6h windows so a single D1 batch stays at 6h scale. */
+export function chunkRefreshRanges(
+  hours: number[], tz: string, size = MAX_OLDER_HOURS_PER_RUN,
+): { from: number; to: number }[] {
+  const out: { from: number; to: number }[] = [];
+  for (const range of contiguousRanges(hours, tz)) {
+    const parts = hourBuckets(range.from, range.to, tz);
+    for (let i = 0; i < parts.length; i += size) {
+      const chunk = parts.slice(i, i + size);
+      out.push({ from: chunk[0]!.start, to: chunk.at(-1)!.end });
+    }
+  }
+  return out;
+}
+
+/** Hours that overlap [start,end) but whose local hour started before start (24h leading fragment). */
+export function bucketLeadingPartials(
+  start: number, end: number, tz: string,
+): { start: number; end: number }[] {
+  if (start >= end) return [];
+  return hourBuckets(start, end, tz)
+    .filter((h) => h.hour_ts < start)
+    .map((h) => ({ start: h.start, end: h.end }));
+}
+
+/** True when the bin is a single local hour (possibly the in-progress hour). */
+export function bucketIsSingleHour(start: number, end: number, tz: string): boolean {
+  if (end <= start) return true;
+  const hs = localHourStart(start, tz);
+  return hs === start && end <= localHourEnd(hs, tz);
+}
+
 function hourCase(hours: HourBucket[]): { sql: string; binds: number[] } {
   if (!hours.length) return { sql: 'NULL', binds: [] };
   const whens = hours.map(() => 'WHEN t.ts>=? AND t.ts<? THEN ?').join(' ');
   return { sql: `CASE ${whens} END`, binds: hours.flatMap((h) => [h.start, h.end, h.hour_ts]) };
 }
 
-async function presentHours(db: D1Database, siteId: string, from: number, to: number): Promise<Set<number>> {
+async function presentHours(db: D1Database, siteId: string, from: number, to: number): Promise<Map<number, number>> {
   const rows = await db.prepare(
-    'SELECT hour_ts FROM dash_site_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<?',
-  ).bind(siteId, from, to).all<{ hour_ts: number }>();
-  return new Set(rows.results.map((r) => r.hour_ts));
+    'SELECT hour_ts, updated_at FROM dash_site_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<?',
+  ).bind(siteId, from, to).all<{ hour_ts: number; updated_at: number | null }>();
+  return new Map(rows.results.map((r) => [r.hour_ts, r.updated_at ?? 0]));
 }
 
 async function runBatch(db: D1Database, stmts: D1PreparedStatement[]): Promise<void> {
@@ -266,7 +344,7 @@ async function refreshWindow(
              t.revenue_usd, t.revenue, t.currency,
              s.source, s.country, s.device_type, s.channel, s.campaign, s.medium, s.referrer
       ${siteTsFrom(table)}
-      LEFT JOIN sessions s ON s.site_id=t.site_id AND s.session_id=t.session_id
+      JOIN sessions s ON s.site_id=t.site_id AND s.session_id=t.session_id
       WHERE t.site_id=? AND t.ts>=? AND t.ts<?`).join(' UNION ALL ');
     const binds = eventTables.flatMap(() => [...hourBinds, siteId, from, to]);
     stmts.push(db.prepare(`
@@ -315,9 +393,11 @@ async function refreshWindow(
     `).bind(siteId, from, to, ...visitTables.map(() => now + 1), siteId));
   }
 
-  for (const table of ['dash_site_hour', 'dash_uv_hour', 'dash_dim_hour', 'dash_dim_uv', 'dash_engage_hour']) {
-    stmts.push(db.prepare(`DELETE FROM ${table} WHERE site_id=? AND hour_ts>=? AND hour_ts<=?`).bind(siteId, hourLo, hourHi));
-  }
+  stmts.push(db.prepare('DELETE FROM dash_site_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<=?').bind(siteId, hourLo, hourHi));
+  stmts.push(db.prepare('DELETE FROM dash_uv_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<=?').bind(siteId, hourLo, hourHi));
+  stmts.push(db.prepare('DELETE FROM dash_engage_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<=?').bind(siteId, hourLo, hourHi));
+  stmts.push(db.prepare(DASH_DIM_HOUR_DELETE_SQL).bind(siteId, hourLo, hourHi));
+  stmts.push(db.prepare(DASH_DIM_UV_DELETE_SQL).bind(siteId, hourLo, hourHi));
 
   stmts.push(db.prepare(`
     INSERT INTO dash_site_hour (site_id, hour_ts, pageviews, events, conversions, revenue_usd, revenue_events,
@@ -362,23 +442,82 @@ async function refreshWindow(
     GROUP BY e.site_id, e.hour_ts, e.session_id, COALESCE(e.path,'')
   `).bind(siteId));
 
-  const dimBinds = ALL_DIMS.map(() => siteId);
+  const unpivot = dimUnpivotJson();
+  const dimAgg = `
+    SELECT e.site_id, json_extract(j.value,'$[0]') AS dim, e.hour_ts, json_extract(j.value,'$[1]') AS key,
+      SUM(CASE WHEN json_extract(j.value,'$[0]')='goal' THEN 1 ELSE e.event='pageview' END),
+      COUNT(*),
+      SUM(${CONVERSION}),
+      SUM(e.revenue), SUM(e.revenue_usd),
+      CASE WHEN COUNT(DISTINCT CASE WHEN e.revenue IS NOT NULL THEN UPPER(COALESCE(e.currency,'USD')) END)=1
+        THEN MAX(CASE WHEN e.revenue IS NOT NULL THEN UPPER(COALESCE(e.currency,'USD')) END) END,
+      COUNT(e.revenue),
+      SUM(CASE WHEN json_extract(j.value,'$[0]')='goal' THEN e.verdict NOT IN ('bot','crawler')
+        ELSE e.verdict NOT IN ('bot','crawler') AND e.event='pageview' END)
+    FROM dash_stage_event e, json_each(${unpivot}) j
+    WHERE e.site_id=? AND ${ELIGIBLE}
+      AND json_extract(j.value,'$[1]') IS NOT NULL AND json_extract(j.value,'$[1]')<>''
+    GROUP BY e.site_id, json_extract(j.value,'$[0]'), e.hour_ts, json_extract(j.value,'$[1]')`;
+  const dimUv = `
+    SELECT DISTINCT e.site_id, json_extract(j.value,'$[0]'), e.hour_ts, json_extract(j.value,'$[1]'), e.visitor_id
+    FROM dash_stage_event e, json_each(${unpivot}) j
+    WHERE e.site_id=? AND ${ELIGIBLE}
+      AND json_extract(j.value,'$[1]') IS NOT NULL AND json_extract(j.value,'$[1]')<>''
+      AND e.visitor_id IS NOT NULL AND e.visitor_id<>''`;
+  const entryHour = ENTRY_DIMS.map(dimHourSelect).join('\n UNION ALL \n');
+  const entryUv = ENTRY_DIMS.map(dimUvSelect).join('\n UNION ALL \n');
   stmts.push(db.prepare(`
     INSERT INTO dash_dim_hour (site_id, dim, hour_ts, key, pageviews, events, conversions, revenue, revenue_usd, currency, sales, pv_clean)
-    ${ALL_DIMS.map(dimHourSelect).join('\n UNION ALL \n')}
-  `).bind(...dimBinds));
+    ${dimAgg}
+    UNION ALL
+    ${entryHour}
+  `).bind(siteId, ...ENTRY_DIMS.map(() => siteId)));
   stmts.push(db.prepare(`
     INSERT OR IGNORE INTO dash_dim_uv (site_id, dim, hour_ts, key, visitor_id)
-    ${ALL_DIMS.map(dimUvSelect).join('\n UNION ALL \n')}
-  `).bind(...dimBinds));
+    ${dimUv}
+    UNION
+    ${entryUv}
+  `).bind(siteId, ...ENTRY_DIMS.map(() => siteId)));
+
+  const hourJson = JSON.stringify(hours.map((h) => ({ hour_ts: h.hour_ts, start: h.start, end: h.end })));
+  stmts.push(db.prepare(`
+    WITH hours AS (
+      SELECT CAST(json_extract(value,'$.hour_ts') AS INTEGER) AS hour_ts,
+        json_extract(value,'$.start') AS a, json_extract(value,'$.end') AS z
+      FROM json_each(?)
+    ), ov AS (
+      SELECT h.hour_ts, COUNT(*) AS visits, SUM(v.pv<=1) AS single_page
+      FROM hours h
+      JOIN dash_visit v ON v.site_id=? AND v.last>=h.a AND v.last<? AND v.first<h.z
+      GROUP BY h.hour_ts
+    ), ms AS (
+      SELECT h.hour_ts, COUNT(*) AS bounce_n, SUM(v.metric_bounce) AS bounce_sum,
+        COUNT(v.metric_duration) AS duration_n, SUM(v.metric_duration) AS duration_sum
+      FROM hours h
+      JOIN dash_visit v ON v.site_id=? AND v.metric_start>=h.a AND v.metric_start<h.z
+      GROUP BY h.hour_ts
+    )
+    UPDATE dash_site_hour SET
+      visits=COALESCE((SELECT visits FROM ov WHERE ov.hour_ts=dash_site_hour.hour_ts),0),
+      single_page=COALESCE((SELECT single_page FROM ov WHERE ov.hour_ts=dash_site_hour.hour_ts),0),
+      bounce_n=COALESCE((SELECT bounce_n FROM ms WHERE ms.hour_ts=dash_site_hour.hour_ts),0),
+      bounce_sum=COALESCE((SELECT bounce_sum FROM ms WHERE ms.hour_ts=dash_site_hour.hour_ts),0),
+      duration_n=COALESCE((SELECT duration_n FROM ms WHERE ms.hour_ts=dash_site_hour.hour_ts),0),
+      duration_sum=(SELECT duration_sum FROM ms WHERE ms.hour_ts=dash_site_hour.hour_ts)
+    WHERE site_id=? AND hour_ts>=? AND hour_ts<=?
+  `).bind(hourJson, siteId, now + 1, siteId, siteId, hourLo, hourHi));
 
   stmts.push(db.prepare('DELETE FROM dash_stage_event WHERE site_id=?').bind(siteId));
 
   const cutoff = now - RETENTION_MS;
   stmts.push(db.prepare('DELETE FROM dash_site_hour WHERE site_id=? AND hour_ts<?').bind(siteId, cutoff));
   stmts.push(db.prepare('DELETE FROM dash_uv_hour WHERE site_id=? AND hour_ts<?').bind(siteId, cutoff));
-  stmts.push(db.prepare('DELETE FROM dash_dim_hour WHERE site_id=? AND hour_ts<?').bind(siteId, cutoff));
-  stmts.push(db.prepare('DELETE FROM dash_dim_uv WHERE site_id=? AND hour_ts<?').bind(siteId, cutoff));
+  stmts.push(db.prepare(
+    'DELETE FROM dash_dim_hour INDEXED BY idx_dash_dim_hour_site_hour WHERE site_id=? AND hour_ts<?',
+  ).bind(siteId, cutoff));
+  stmts.push(db.prepare(
+    'DELETE FROM dash_dim_uv INDEXED BY idx_dash_dim_uv_site_hour WHERE site_id=? AND hour_ts<?',
+  ).bind(siteId, cutoff));
   stmts.push(db.prepare('DELETE FROM dash_engage_hour WHERE site_id=? AND hour_ts<?').bind(siteId, cutoff));
   stmts.push(db.prepare('DELETE FROM dash_visit WHERE site_id=? AND last<?').bind(siteId, cutoff));
 
@@ -393,11 +532,11 @@ export async function refreshSiteDashSummary(
   const coverFrom = localHourStart(now - COVER_HOURS * HOUR_MS, tz);
   const present = await presentHours(db, siteId, coverFrom, now + 1);
   const hours = pickRebuildHours(now, tz, present);
-  for (const range of contiguousRanges(hours, tz)) {
+  for (const range of chunkRefreshRanges(hours, tz)) {
     await refreshWindow(db, siteId, tz, range.from, range.to, now, tablesSet);
   }
   const after = await presentHours(db, siteId, coverFrom, now + 1);
-  const still = pickRebuildHours(now, tz, after).filter((h) => !after.has(h) && h !== localHourStart(now, tz));
+  const still = pickRebuildHours(now, tz, after).filter((h) => !hourIsSettled(h, after.get(h), now, tz) && h !== localHourStart(now, tz));
   return { hours, more: still.length > 0 };
 }
 
@@ -427,12 +566,14 @@ export async function summaryCoverageOk(
   const stop = Math.min(period.endTs, period.now + 1);
   if (stop <= period.startTs) return false;
   const need = coverageHours(period.startTs, stop, period.now, period.tz);
-  if (!need.length) return true;
+  if (!need.length) return false;
   const rows = await db.prepare(`
-    SELECT COUNT(*) AS n FROM dash_site_hour
+    SELECT hour_ts, updated_at FROM dash_site_hour
     WHERE site_id=? AND hour_ts IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
-  `).bind(siteId, JSON.stringify(need)).first<{ n: number }>();
-  return (rows?.n ?? 0) >= need.length;
+  `).bind(siteId, JSON.stringify(need)).all<{ hour_ts: number; updated_at: number | null }>();
+  if (rows.results.length < need.length) return false;
+  const byHour = new Map(rows.results.map((r) => [r.hour_ts, r.updated_at ?? 0]));
+  return need.every((h) => hourIsSettled(h, byHour.get(h), period.now, period.tz));
 }
 
 function minuteBuckets(buckets: ReportBucket[]): boolean {
@@ -469,13 +610,31 @@ export async function metricsFromSummary(
     : null;
   const leadBinds = leadTables.flatMap(() => [siteId, lead!.start, lead!.end]);
   const elig = visitEventPredicate('e');
+  const binPayload = buckets.map((b) => {
+    const z = Math.min(b.end, stop);
+    return {
+      start: b.start,
+      end: b.end,
+      singleHour: bucketIsSingleHour(b.start, z, period.tz) ? 1 : 0,
+    };
+  });
+  const multi = binPayload.filter((b, i) => !b.singleHour && buckets[i]!.start < stop);
+  const anyMulti = multi.length > 0;
+  const visLastLo = anyMulti ? Math.min(...multi.map((b) => b.start)) : 0;
+  const visFirstHi = anyMulti ? Math.max(...multi.map((b) => Math.min(b.end, stop))) : 0;
+  const visLastHi = visFirstHi + SESSION_MAX_SPAN_MS;
 
   const result = await db.prepare(`
     WITH bins AS MATERIALIZED (
-      SELECT CAST(key AS INTEGER) AS slot, json_extract(value,'$.start') AS a, json_extract(value,'$.end') AS z
+      SELECT CAST(key AS INTEGER) AS slot, json_extract(value,'$.start') AS a,
+        json_extract(value,'$.end') AS z, json_extract(value,'$.singleHour') AS singleHour
       FROM json_each(?)
     )
     ${leadSql ? `, lead_raw AS MATERIALIZED (${leadSql})` : ''}
+    ${anyMulti ? `, vis AS MATERIALIZED (
+      SELECT first, last, pv, metric_start, metric_duration, metric_bounce
+      FROM dash_visit WHERE site_id=? AND last>=? AND last<? AND first<?
+    )` : ''}
     SELECT b.slot,
       COALESCE(v.visits,0) AS visits,
       COALESCE(u.visitors,0) AS visitors,
@@ -488,21 +647,38 @@ export async function metricsFromSummary(
       COALESCE(s.bot,0) AS bot, COALESCE(s.crawler,0) AS crawler,
       g.avg_duration_ms,
       COALESCE(s.conversions,0) AS conversions,
-      COALESCE(s.revenue,0) AS revenue,
+      s.revenue,
       COALESCE(c.converted_visitors,0) AS converted_visitors,
       COALESCE(s.revenue_events,0) AS revenue_events,
       s.total_revenue
     FROM bins b
     LEFT JOIN (
-      SELECT b.slot, COUNT(*) AS visits, AVG(v.pv<=1) AS single_page_rate
-      FROM bins b JOIN dash_visit v ON v.site_id=? AND v.first<b.z AND v.last>=b.a
-      GROUP BY b.slot
+      SELECT slot, visits, single_page_rate FROM (
+        SELECT b.slot, h.visits AS visits,
+          CASE WHEN h.visits>0 THEN h.single_page*1.0/h.visits END AS single_page_rate
+        FROM bins b JOIN dash_site_hour h ON h.site_id=? AND h.hour_ts=b.a
+        WHERE b.singleHour
+        ${anyMulti ? `UNION ALL
+        SELECT b.slot, COUNT(*) AS visits, AVG(v.pv<=1) AS single_page_rate
+        FROM bins b JOIN vis v ON v.first<b.z AND v.last>=b.a
+        WHERE NOT b.singleHour
+        GROUP BY b.slot` : ''}
+      )
     ) v USING(slot)
     LEFT JOIN (
-      SELECT b.slot, ROUND(AVG(v.metric_bounce),4) AS bounce_rate,
-        CAST(AVG(v.metric_duration) AS INTEGER) AS visit_duration_ms
-      FROM bins b JOIN dash_visit v ON v.site_id=? AND v.metric_start>=b.a AND v.metric_start<b.z
-      GROUP BY b.slot
+      SELECT slot, bounce_rate, visit_duration_ms FROM (
+        SELECT b.slot,
+          CASE WHEN h.bounce_n>0 THEN ROUND(h.bounce_sum*1.0/h.bounce_n,4) END AS bounce_rate,
+          CASE WHEN h.duration_n>0 THEN CAST(h.duration_sum/h.duration_n AS INTEGER) END AS visit_duration_ms
+        FROM bins b JOIN dash_site_hour h ON h.site_id=? AND h.hour_ts=b.a
+        WHERE b.singleHour
+        ${anyMulti ? `UNION ALL
+        SELECT b.slot, ROUND(AVG(v.metric_bounce),4) AS bounce_rate,
+          CAST(AVG(v.metric_duration) AS INTEGER) AS visit_duration_ms
+        FROM bins b JOIN vis v ON v.metric_start>=b.a AND v.metric_start<b.z
+        WHERE NOT b.singleHour
+        GROUP BY b.slot` : ''}
+      )
     ) q USING(slot)
     LEFT JOIN (
       SELECT slot, SUM(pageviews) AS pageviews, SUM(events) AS events, SUM(conversions) AS conversions,
@@ -559,9 +735,11 @@ export async function metricsFromSummary(
     ) g USING(slot)
     ORDER BY b.slot
   `).bind(
-    JSON.stringify(buckets),
+    JSON.stringify(binPayload),
     ...leadBinds,
-    siteId, siteId, siteId, siteId, siteId, siteId,
+    ...(anyMulti ? [siteId, visLastLo, visLastHi, visFirstHi] : []),
+    siteId, siteId,
+    siteId, siteId, siteId, siteId,
   ).all<ReportRow>();
 
   const bySlot = new Map(result.results.map((r) => [Number(r.slot), r]));
@@ -575,6 +753,7 @@ export async function metricsFromSummary(
       slot: i,
       time_on_page: null,
       scroll_depth: null,
+      revenue: r.revenue ?? null,
       total_revenue: r.total_revenue ?? null,
     };
   });
@@ -599,6 +778,7 @@ export async function breakdownFromSummary(
   const spec = dimLiveSpec(dim);
   if (!spec) return null;
   const stop = Math.min(period.endTs, period.now + 1);
+  const lastHi = stop + SESSION_MAX_SPAN_MS;
   const lead = period.subDay ? partialHours(period.startTs, stop, period.tz).leading : null;
   const existing = lead ? await existingEventTables(db) : new Set<string>();
   const leadTables = lead ? tablesForSpan(lead.start, lead.end, existing) : [];
@@ -671,7 +851,7 @@ export async function breakdownFromSummary(
     )
     ${includeVisits ? `, visits AS (
       SELECT ${vk} AS key, COUNT(*) AS visits, COUNT(DISTINCT visitor_id) AS visit_uv
-      FROM dash_visit WHERE site_id=? AND first<? AND last>=? AND ${vk} IS NOT NULL AND ${vk}<>''
+      FROM dash_visit WHERE site_id=? AND first<? AND last>=? AND last<? AND ${vk} IS NOT NULL AND ${vk}<>''
       GROUP BY ${vk}
     ), bounce AS (
       SELECT ${vk} AS key, COUNT(*) AS bounce_sessions, SUM(metric_bounce) AS bounces,
@@ -720,7 +900,7 @@ export async function breakdownFromSummary(
     siteId, dim, period.startTs, stop,
     siteId, dim, period.startTs, stop,
     siteId, period.startTs, stop,
-    ...(includeVisits ? [siteId, stop, period.startTs, siteId, period.startTs, stop] : []),
+    ...(includeVisits ? [siteId, stop, period.startTs, lastHi, siteId, period.startTs, stop] : []),
     ...(dim === 'page' ? [siteId, period.startTs, stop] : []),
     ...(dim === 'exit_page' ? [siteId, period.startTs, stop] : []),
     limit,

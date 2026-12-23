@@ -267,6 +267,9 @@ CREATE TABLE dash_site_hour (
   revenue_events INTEGER NOT NULL DEFAULT 0,
   clean INTEGER NOT NULL DEFAULT 0, suspect INTEGER NOT NULL DEFAULT 0,
   bot INTEGER NOT NULL DEFAULT 0, crawler INTEGER NOT NULL DEFAULT 0,
+  visits INTEGER NOT NULL DEFAULT 0, single_page INTEGER NOT NULL DEFAULT 0,
+  bounce_n INTEGER NOT NULL DEFAULT 0, bounce_sum INTEGER NOT NULL DEFAULT 0,
+  duration_n INTEGER NOT NULL DEFAULT 0, duration_sum INTEGER,
   updated_at INTEGER, PRIMARY KEY (site_id, hour_ts)
 );
 CREATE TABLE dash_uv_hour (
@@ -290,10 +293,12 @@ CREATE TABLE dash_dim_hour (
   currency TEXT, sales INTEGER NOT NULL DEFAULT 0, pv_clean INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (site_id, dim, hour_ts, key)
 );
+CREATE INDEX idx_dash_dim_hour_site_hour ON dash_dim_hour(site_id, hour_ts);
 CREATE TABLE dash_dim_uv (
   site_id TEXT NOT NULL, dim TEXT NOT NULL, hour_ts INTEGER NOT NULL, key TEXT NOT NULL,
   visitor_id TEXT NOT NULL, PRIMARY KEY (site_id, dim, hour_ts, key, visitor_id)
 );
+CREATE INDEX idx_dash_dim_uv_site_hour ON dash_dim_uv(site_id, hour_ts);
 CREATE TABLE dash_engage_hour (
   site_id TEXT NOT NULL, hour_ts INTEGER NOT NULL, session_id TEXT NOT NULL,
   path TEXT NOT NULL DEFAULT '', dwell_ms INTEGER, scroll_max INTEGER,

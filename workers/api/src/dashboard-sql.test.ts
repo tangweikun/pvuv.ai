@@ -9,7 +9,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { reportBreakdown, reportBuckets, reportInput, reportMetrics } from './plausible-report.ts';
 import { parsePeriod, type Filter, type Period } from './queries.ts';
 import {
-  DASH_DIM_UV_LOOKUP_SQL, localHourStart, metricsFromSummary, refreshSiteDashSummary,
+  bucketIsSingleHour, bucketLeadingPartials, DASH_DIM_HOUR_DELETE_SQL, DASH_DIM_UV_DELETE_SQL,
+  DASH_DIM_UV_LOOKUP_SQL, DASH_SITE_HOUR_RANGE_SQL, DASH_VISIT_SPAN_SQL, HOUR_MS,
+  localHourStart, metricsFromSummary, pickRebuildHours, refreshSiteDashSummary,
   summaryCoverageOk,
 } from './dash-summary.ts';
 
@@ -424,16 +426,17 @@ describe('generated report SQL on node:sqlite', () => {
     assert.equal(summary[0]!.pageviews > 0, true);
   });
 
-  it('fills at most 6 hours per run and repairs a missed previous hour', async () => {
+  it('fills the current local day first so today can leave live scans after one cron', async () => {
     const sqlite = seed();
     sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
     const d1 = sqliteD1(sqlite);
     const first = await refreshSiteDashSummary(d1, SITE, 'UTC', NOW);
     assert.ok(first);
-    assert.ok(first.hours.length <= 6);
+    assert.ok(first.hours.length >= 16 && first.hours.length <= 24);
     assert.equal(first.more, true);
     const n = sqlite.prepare('SELECT COUNT(*) AS n FROM dash_site_hour WHERE site_id=?').get(SITE) as { n: number };
-    assert.ok(n.n <= 6);
+    assert.ok(n.n >= 16 && n.n <= 24);
+    assert.equal(await summaryCoverageOk(d1, SITE, dayPeriod), true);
   });
 
   it('rewrites the closed previous hour after a missed :05 cron', async () => {
@@ -455,6 +458,64 @@ describe('generated report SQL on node:sqlite', () => {
       'SELECT 1 AS ok FROM dash_site_hour WHERE site_id=? AND hour_ts=?',
     ).get(SITE, hour15start) as { ok: number } | undefined;
     assert.equal(hour15?.ok, 1);
+  });
+
+  it('rewrites a closed hour that was only filled for the first five minutes', async () => {
+    const sqlite = seed();
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    const d1 = sqliteD1(sqlite);
+    const at1605 = Date.UTC(2026, 11, 23, 16, 5, 0);
+    await refreshUntilCovered(d1, at1605);
+    const hour16 = Date.UTC(2026, 11, 23, 16, 0, 0);
+    const present = new Map(
+      (sqlite.prepare('SELECT hour_ts, updated_at FROM dash_site_hour WHERE site_id=?').all(SITE) as { hour_ts: number; updated_at: number }[])
+        .map((r) => [r.hour_ts, r.updated_at]),
+    );
+    assert.ok((present.get(hour16) ?? 0) < Date.UTC(2026, 11, 23, 17, 0, 0));
+    const later = pickRebuildHours(Date.UTC(2026, 11, 23, 18, 5, 0), 'UTC', present);
+    assert.ok(later.includes(hour16));
+  });
+
+  it('does not claim coverage for today in the first minutes after midnight', async () => {
+    const sqlite = seed();
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    const d1 = sqliteD1(sqlite);
+    const midnight = Date.UTC(2026, 11, 23, 0, 3, 0);
+    const period = parsePeriod('today', 'UTC', midnight);
+    assert.equal(await summaryCoverageOk(d1, SITE, period), false);
+  });
+
+  it('deletes dim rows by (site_id, hour_ts) and bounds visit overlap scans', async () => {
+    const sqlite = seed();
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    const d1 = sqliteD1(sqlite);
+    await refreshUntilCovered(d1);
+    const dimDel = await d1.prepare(`EXPLAIN QUERY PLAN ${DASH_DIM_UV_DELETE_SQL}`)
+      .bind(SITE, T0, NOW).all<{ detail: string }>();
+    const dimDetails = dimDel.results.map((r) => r.detail).join('\n');
+    assert.match(dimDetails, /idx_dash_dim_uv_site_hour/);
+    assert.match(dimDetails, /hour_ts/);
+    const hourDel = await d1.prepare(`EXPLAIN QUERY PLAN ${DASH_DIM_HOUR_DELETE_SQL}`)
+      .bind(SITE, T0, NOW).all<{ detail: string }>();
+    assert.match(hourDel.results.map((r) => r.detail).join('\n'), /idx_dash_dim_hour_site_hour/);
+    const vis = await d1.prepare(`EXPLAIN QUERY PLAN ${DASH_VISIT_SPAN_SQL}`)
+      .bind(SITE, T0, NOW + 86_400_000, NOW + 1).all<{ detail: string }>();
+    const visDetails = vis.results.map((r) => r.detail).join('\n');
+    assert.match(visDetails, /idx_dash_visit_span/);
+    assert.match(visDetails, /last>/);
+    assert.match(visDetails, /last</);
+    const siteH = await d1.prepare(`EXPLAIN QUERY PLAN ${DASH_SITE_HOUR_RANGE_SQL}`)
+      .bind(SITE, T0, NOW).all<{ detail: string }>();
+    const siteDetails = siteH.results.map((r) => r.detail).join('\n');
+    assert.match(siteDetails, /dash_site_hour/);
+    assert.match(siteDetails, /hour_ts/);
+    assert.equal(bucketLeadingPartials(T0, NOW, 'UTC').length, 0);
+    assert.ok(bucketLeadingPartials(T0 + 30 * 60_000, NOW, 'UTC').length >= 1);
+    assert.equal(bucketIsSingleHour(T0, T0 + HOUR_MS, 'UTC'), true);
+    assert.equal(bucketIsSingleHour(T0, NOW, 'UTC'), false);
+    const src = readFileSync(new URL('./dash-summary.ts', import.meta.url), 'utf8');
+    assert.match(src, /json_each\(\$\{unpivot\}\)/);
+    assert.doesNotMatch(src, /ALL_DIMS\.map\(dimHourSelect\)\.join/);
   });
 });
 

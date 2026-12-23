@@ -23,6 +23,12 @@ CREATE TABLE IF NOT EXISTS dash_site_hour (
   suspect         INTEGER NOT NULL DEFAULT 0,
   bot             INTEGER NOT NULL DEFAULT 0,
   crawler         INTEGER NOT NULL DEFAULT 0,
+  visits          INTEGER NOT NULL DEFAULT 0,
+  single_page     INTEGER NOT NULL DEFAULT 0,
+  bounce_n        INTEGER NOT NULL DEFAULT 0,
+  bounce_sum      INTEGER NOT NULL DEFAULT 0,
+  duration_n      INTEGER NOT NULL DEFAULT 0,
+  duration_sum    INTEGER,
   updated_at      INTEGER,
   PRIMARY KEY (site_id, hour_ts)
 );
@@ -76,6 +82,10 @@ CREATE TABLE IF NOT EXISTS dash_dim_hour (
   pv_clean      INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (site_id, dim, hour_ts, key)
 );
+-- Hour-range deletes (cron rewrite / retention) cannot use the dim-first PK
+-- without a dim predicate; this index keeps those deletes from scanning the
+-- site's whole 40-day history.
+CREATE INDEX IF NOT EXISTS idx_dash_dim_hour_site_hour ON dash_dim_hour(site_id, hour_ts);
 
 CREATE TABLE IF NOT EXISTS dash_dim_uv (
   site_id     TEXT NOT NULL,
@@ -85,6 +95,7 @@ CREATE TABLE IF NOT EXISTS dash_dim_uv (
   visitor_id  TEXT NOT NULL,
   PRIMARY KEY (site_id, dim, hour_ts, key, visitor_id)
 );
+CREATE INDEX IF NOT EXISTS idx_dash_dim_uv_site_hour ON dash_dim_uv(site_id, hour_ts);
 
 CREATE TABLE IF NOT EXISTS dash_engage_hour (
   site_id      TEXT NOT NULL,

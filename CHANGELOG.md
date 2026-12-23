@@ -44,9 +44,17 @@ breaking changes, always with a D1 migration and upgrade notes in
   Daily `rollup_*` tables are not used for those cards. Filtered views and
   missing coverage fall back to the live path. Summaries refresh on the
   existing hourly cron (`5 * * * *`, at minute 5) from a single staged event
-  scan, at most 6 local hours per site per run, with 40-day retention.
-  Closed hours stay serveable between `:00` and `:05`; the in-progress hour
-  is optional. Today's numbers can lag up to about 65 minutes.
+  scan. The current local day (up to 24 hours) fills in one cron as sequential
+  6-hour D1 batches; older gaps in the 25h window fill 6 hours at a time.
+  Dim deletes use `(site_id, hour_ts)` indexes. Closed hours stay serveable
+  between `:00` and `:05`; a closed hour only written for the first ~5 minutes
+  is rewritten if a later cron is missed. Hourly timeseries visits read
+  `dash_site_hour`; period totals count `dash_visit` once with `last` bounded
+  (`last>=? AND last<? AND first<?`), never per-bin scans through the newest
+  rows. 40-day retention. Today's
+  numbers can lag up to about 65 minutes. After 0024, the first hourly cron
+  is enough for unfiltered `period=today`; `24h` needs one more run for
+  yesterday.
 - Dashboard loads fetch overview first, then the chart and primary cards,
   then country/browser/goals, then quality and alerts (`insightsReady`
   waits for that third wave, not only for page).
