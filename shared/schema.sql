@@ -270,6 +270,8 @@ CREATE TABLE dash_site_hour (
   visits INTEGER NOT NULL DEFAULT 0, single_page INTEGER NOT NULL DEFAULT 0,
   bounce_n INTEGER NOT NULL DEFAULT 0, bounce_sum INTEGER NOT NULL DEFAULT 0,
   duration_n INTEGER NOT NULL DEFAULT 0, duration_sum INTEGER,
+  visitors INTEGER NOT NULL DEFAULT 0, converted_visitors INTEGER NOT NULL DEFAULT 0,
+  engage_n INTEGER NOT NULL DEFAULT 0, engage_sum INTEGER,
   updated_at INTEGER, PRIMARY KEY (site_id, hour_ts)
 );
 CREATE TABLE dash_uv_hour (
@@ -313,3 +315,49 @@ CREATE TABLE dash_stage_event (
   source TEXT, country TEXT, device_type TEXT, channel TEXT, campaign TEXT, medium TEXT, referrer TEXT
 );
 CREATE INDEX idx_dash_stage_site_hour ON dash_stage_event(site_id, hour_ts);
+CREATE TABLE dash_uv_day (
+  site_id TEXT NOT NULL, day_ts INTEGER NOT NULL, visitor_id TEXT NOT NULL,
+  PRIMARY KEY (site_id, day_ts, visitor_id)
+);
+CREATE TABLE dash_dim_uv_day (
+  site_id TEXT NOT NULL, dim TEXT NOT NULL, day_ts INTEGER NOT NULL, key TEXT NOT NULL,
+  visitor_id TEXT NOT NULL, PRIMARY KEY (site_id, dim, day_ts, key, visitor_id)
+);
+CREATE INDEX idx_dash_dim_uv_day_site_day ON dash_dim_uv_day(site_id, day_ts);
+CREATE TABLE dash_site_day (
+  site_id TEXT NOT NULL, day_ts INTEGER NOT NULL,
+  pageviews INTEGER NOT NULL DEFAULT 0, events INTEGER NOT NULL DEFAULT 0,
+  conversions INTEGER NOT NULL DEFAULT 0, revenue_usd REAL, revenue_events INTEGER NOT NULL DEFAULT 0,
+  clean INTEGER NOT NULL DEFAULT 0, suspect INTEGER NOT NULL DEFAULT 0,
+  bot INTEGER NOT NULL DEFAULT 0, crawler INTEGER NOT NULL DEFAULT 0,
+  visits INTEGER NOT NULL DEFAULT 0, single_page INTEGER NOT NULL DEFAULT 0,
+  bounce_n INTEGER NOT NULL DEFAULT 0, bounce_sum INTEGER NOT NULL DEFAULT 0,
+  duration_n INTEGER NOT NULL DEFAULT 0, duration_sum INTEGER,
+  visitors INTEGER NOT NULL DEFAULT 0, converted_visitors INTEGER NOT NULL DEFAULT 0,
+  engage_n INTEGER NOT NULL DEFAULT 0, engage_sum INTEGER, updated_at INTEGER,
+  PRIMARY KEY (site_id, day_ts)
+);
+CREATE TABLE dash_period (
+  site_id TEXT NOT NULL, kind TEXT NOT NULL, start_ts INTEGER NOT NULL, end_ts INTEGER NOT NULL,
+  pageviews INTEGER NOT NULL DEFAULT 0, events INTEGER NOT NULL DEFAULT 0,
+  conversions INTEGER NOT NULL DEFAULT 0, revenue_usd REAL, revenue_events INTEGER NOT NULL DEFAULT 0,
+  clean INTEGER NOT NULL DEFAULT 0, suspect INTEGER NOT NULL DEFAULT 0,
+  bot INTEGER NOT NULL DEFAULT 0, crawler INTEGER NOT NULL DEFAULT 0,
+  visits INTEGER NOT NULL DEFAULT 0, single_page INTEGER NOT NULL DEFAULT 0,
+  bounce_n INTEGER NOT NULL DEFAULT 0, bounce_sum INTEGER NOT NULL DEFAULT 0,
+  duration_n INTEGER NOT NULL DEFAULT 0, duration_sum INTEGER,
+  visitors INTEGER NOT NULL DEFAULT 0, converted_visitors INTEGER NOT NULL DEFAULT 0,
+  engage_n INTEGER NOT NULL DEFAULT 0, engage_sum INTEGER, updated_at INTEGER,
+  PRIMARY KEY (site_id, kind)
+);
+CREATE TABLE dash_period_dim (
+  site_id TEXT NOT NULL, kind TEXT NOT NULL, dim TEXT NOT NULL, key TEXT NOT NULL,
+  uv INTEGER NOT NULL DEFAULT 0, pageviews INTEGER NOT NULL DEFAULT 0, events INTEGER NOT NULL DEFAULT 0,
+  pv_clean INTEGER NOT NULL DEFAULT 0, sales INTEGER NOT NULL DEFAULT 0,
+  revenue REAL, revenue_usd REAL, currency TEXT,
+  visits INTEGER, visit_uv INTEGER,
+  bounce_n INTEGER NOT NULL DEFAULT 0, bounce_sum INTEGER NOT NULL DEFAULT 0,
+  duration_n INTEGER NOT NULL DEFAULT 0, duration_sum INTEGER,
+  dwell_sum INTEGER, dwell_n INTEGER NOT NULL DEFAULT 0, scroll_sum INTEGER, scroll_n INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (site_id, kind, dim, key)
+);

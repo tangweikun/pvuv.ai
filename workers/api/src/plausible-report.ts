@@ -261,7 +261,7 @@ export async function reportMetrics(
 ): Promise<ReportRow[]> {
   if (!buckets.length) return [];
   if (!filters.length) {
-    const summary = await metricsFromSummary(db, siteId, period, buckets);
+    const summary = await metricsFromSummary(db, siteId, period, buckets, metric);
     if (summary) return summary;
   }
   const wantVisits = !metric || visitMetrics.has(metric);

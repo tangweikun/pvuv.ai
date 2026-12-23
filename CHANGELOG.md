@@ -37,24 +37,34 @@ breaking changes, always with a D1 migration and upgrade notes in
   c.started_at`. Tab reconstruction still uses the session index.
 - Unfiltered overview, timeseries (including `metric=uv`), page, source,
   country, browser, goals, and the other dashboard breakdowns read hourly
-  `dash_*` summary tables instead of scanning raw events. Period UV is
-  `COUNT(DISTINCT visitor_id)` over `dash_uv_hour` / `dash_dim_uv`, never a
+  `dash_*` summary tables instead of scanning raw events. Period UV for
+  today / yesterday / 7d / 30d is stored on `dash_period` (from
+  `dash_uv_day`, not a scan of every visitor-hour on load) and is never a
   sum of hourly distinct counts. Unfiltered reads aggregate in SQL for one
-  dimension at a time (`dash_dim_*` PK is `(site_id, dim, hour_ts, …)`).
-  Daily `rollup_*` tables are not used for those cards. Filtered views and
-  missing coverage fall back to the live path. Summaries refresh on the
-  existing hourly cron (`5 * * * *`, at minute 5) from a single staged event
-  scan. The current local day (up to 24 hours) fills in one cron as sequential
-  6-hour D1 batches; older gaps in the 25h window fill 6 hours at a time.
-  Dim deletes use `(site_id, hour_ts)` indexes. Closed hours stay serveable
-  between `:00` and `:05`; a closed hour only written for the first ~5 minutes
-  is rewritten if a later cron is missed. Hourly timeseries visits read
-  `dash_site_hour`; period totals count `dash_visit` once with `last` bounded
-  (`last>=? AND last<? AND first<?`), never per-bin scans through the newest
-  rows. 40-day retention. Today's
-  numbers can lag up to about 65 minutes. After 0024, the first hourly cron
-  is enough for unfiltered `period=today`; `24h` needs one more run for
-  yesterday.
+  dimension at a time (`dash_dim_*` PK is `(site_id, dim, hour_ts, …)`;
+  calendar cards read `dash_period_dim`). Daily `rollup_*` tables are not
+  used for those cards. Filtered views and missing coverage fall back to
+  the live path. Summaries refresh on the existing hourly cron
+  (`5 * * * *`, at minute 5). Each D1 transaction rewrites one local hour:
+  engagement events are not staged (they write `dash_engage_hour` from
+  `events` directly); dims are per-`INSERT`, not `json_each` unpivot.
+  `SELECT MIN(started_at)` uses `idx_sess_site_last_active`. The current
+  local day (up to 24 hours) fills in one cron as sequential 1-hour
+  batches; after today is filled, up to 22 older hours fill per run so
+  7d/30d history can catch up without a multi-hour write. 7d/30d cubes
+  rebuild when their window moves or a history hour in that window is
+  filled, not on every `:05`. Dim deletes use `(site_id, hour_ts)`
+  indexes. Closed hours stay serveable between `:00` and `:05`; a closed
+  hour only written for the first ~5 minutes is rewritten if a later cron
+  is missed. Hourly timeseries read `dash_site_hour` (including
+  `visitors`); 7d/30d day charts read `dash_site_day`. Period totals count
+  `dash_visit` once with `last` bounded (`last>=? AND last<? AND first<?`)
+  at refresh time, not per dashboard card. 40-day retention; visitor-hour
+  grains keep 25h for rolling `24h`. Today's numbers can lag up to about
+  65 minutes. After 0024, the first hourly cron is enough for unfiltered
+  `period=today` (after `:05`; `00:00`–`00:04` UTC still live, small
+  volume). `24h` needs the 25h window. 7d needs ~7 further hourly crons
+  of history; 30d ~30.
 - Dashboard loads fetch overview first, then the chart and primary cards,
   then country/browser/goals, then quality and alerts (`insightsReady`
   waits for that third wave, not only for page).

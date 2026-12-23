@@ -121,7 +121,7 @@ export function eventTableRange(
 }
 
 export const CANDIDATE_LOOKBACK_SQL =
-  'SELECT MIN(started_at) AS lo FROM sessions WHERE site_id=? AND last_active_at>=? AND started_at<?';
+  'SELECT MIN(started_at) AS lo FROM sessions INDEXED BY idx_sess_site_last_active WHERE site_id=? AND last_active_at>=? AND started_at<?';
 
 /** Tab reconstruction only: probe each candidate via (session_id). */
 export function sessionIndexedEventFrom(table: string): string {

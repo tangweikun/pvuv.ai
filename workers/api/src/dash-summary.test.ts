@@ -1,8 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  bucketLeadingPartials, chunkRefreshRanges, completeHours, COVER_HOURS, HOUR_MS,
-  hourBuckets, localHourStart, MAX_HOURS_PER_RUN, MAX_OLDER_HOURS_PER_RUN,
+  bucketLeadingPartials, chunkRefreshRanges, completeHours, HISTORY_HOURS, HOUR_MS,
+  hourBuckets, localHourStart, MAX_HOURS_PER_RUN, MAX_HOURS_PER_WINDOW,
   partialHours, pickRebuildHours,
 } from './dash-summary.ts';
 import { reportBuckets } from './plausible-report.ts';
@@ -45,11 +45,13 @@ describe('dash-summary hour alignment', () => {
     assert.ok(second.includes(current));
     assert.ok(second.includes(prev));
     assert.ok(second.some((h) => !present.has(h)));
-    const filled = new Set(hourBuckets(localHourStart(now - COVER_HOURS * HOUR_MS, 'UTC'), now + 1, 'UTC').map((h) => h.hour_ts));
+    const filled = new Set(hourBuckets(localHourStart(now - HISTORY_HOURS * HOUR_MS, 'UTC'), now + 1, 'UTC').map((h) => h.hour_ts));
     const done = pickRebuildHours(now, 'UTC', filled);
     assert.deepEqual(done, [prev, current]);
     const windows = chunkRefreshRanges(first, 'UTC');
-    assert.ok(windows.every((w) => hourBuckets(w.from, w.to, 'UTC').length <= MAX_OLDER_HOURS_PER_RUN));
+    assert.ok(windows.every((w) => hourBuckets(w.from, w.to, 'UTC').length <= MAX_HOURS_PER_WINDOW));
+    assert.ok(second.length <= MAX_HOURS_PER_RUN);
+    assert.equal(MAX_HOURS_PER_WINDOW, 1);
     assert.equal(bucketLeadingPartials(Date.UTC(2026, 11, 23, 0, 0, 0), now, 'UTC').length, 0);
   });
 

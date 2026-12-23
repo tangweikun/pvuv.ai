@@ -29,6 +29,7 @@ export interface Period {
   tz: string;    // site timezone the range is expressed in
   now: number;   // server instant the range was resolved at (for today-split)
   subDay?: boolean; // rolling intraday window (e.g. last 24h): chart uses hour/minute buckets only
+  preset?: string; // parsePeriod token: today / yesterday / 24h / 7d / 30d / ...
 }
 
 type YMD = { y: number; m0: number; d: number };
@@ -53,7 +54,7 @@ export function parsePeriod(raw: string | null, tz = 'UTC', now: number = Date.n
     const e = localYMD(endTs - 1, tz);
     return {
       start: dayStr(s.y, s.m0, s.d), end: dayStr(e.y, e.m0, e.d),
-      startTs, endTs, tz, now, subDay: true,
+      startTs, endTs, tz, now, subDay: true, preset: '24h',
     };
   }
 
@@ -98,6 +99,7 @@ export function parsePeriod(raw: string | null, tz = 'UTC', now: number = Date.n
     endTs: localMidnightUtc(tz, endNext.y, endNext.m0, endNext.d),
     tz,
     now,
+    preset: token,
   };
 }
 

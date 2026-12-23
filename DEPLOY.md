@@ -199,11 +199,13 @@ Unfiltered dashboard cards read hourly `dash_*` tables from
 API and cron deploys that read and refresh those tables; this tree does not
 apply it to production for you. If 0024 is missing, the API falls back to
 live event scans. After 0024, the first hourly cron restages the current local
-day (up to 24 hours, written as sequential 6-hour D1 batches) so
-`period=today` can leave live event scans; remaining hours in the 25h window
-fill 6 at a time on later runs (`period=24h` needs one more hourly cron for
-yesterday). Closed hours remain readable between `:00` and `:05`. Rows older
-than 40 days are deleted. Numbers can lag until the next `:05` cron (up to
+day (up to 24 hours, each hour its own D1 transaction) so `period=today` can
+leave live event scans after `:05`. Between `00:00` and `00:04` UTC, today
+has no closed hour yet and still uses the live path (minutes of data). Older
+hours fill up to 22 per later run (`period=24h` needs the 25h window; 7d/30d
+need history hours before those cubes exist). Closed hours remain readable
+between `:00` and `:05`. Rows older than 40 days are deleted; visitor-hour
+grains keep 25 hours. Numbers can lag until the next `:05` cron (up to
 ~65 minutes). Do not enable D1 paid add-ons for this.
 
 ### D1 read replication (dashboard reads)
