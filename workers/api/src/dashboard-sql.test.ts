@@ -9,6 +9,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { reportBreakdown, reportBuckets, reportInput, reportMetrics } from './plausible-report.ts';
 import { alerts, parsePeriod, quality, type Filter, type Period } from './queries.ts';
 import {
+  ALERT_DAY_SQL, ALERT_HOUR_SQL, ALERT_PERIOD_SQL, ALERT_SESS_HOUR_SQL,
+  ALERT_SOURCE_DAY_SQL, ALERT_SOURCE_HOUR_SQL, ALERT_SOURCE_HOUR_INSERT_SQL,
   bucketIsSingleHour, bucketLeadingPartials, CUBE_STAGING, CUBE_VISIT_DIMS, cubeVisitJoinSql,
   DASH_DIM_HOUR_DELETE_SQL, DASH_DIM_UV_DELETE_SQL,
   DASH_DIM_UV_LOOKUP_SQL, DASH_SESS_MIN_SQL, DASH_SITE_HOUR_RANGE_SQL, DASH_UV_DAY_FROM_HOUR_SQL,
@@ -610,6 +612,40 @@ describe('generated report SQL on node:sqlite', () => {
       'EXPLAIN QUERY PLAN DELETE FROM dash_period_dim WHERE site_id=? AND kind=?',
     ).bind(SITE, CUBE_STAGING('today')).all<{ detail: string }>();
     assert.match(pruneKind.results.map((r) => r.detail).join('\n'), /dash_period_dim/);
+    const alertPeriodPlan = await d1.prepare(`EXPLAIN QUERY PLAN ${ALERT_PERIOD_SQL}`)
+      .bind(SITE, 'today').all<{ detail: string }>();
+    const alertPeriodDetails = alertPeriodPlan.results.map((r) => r.detail).join('\n');
+    assert.match(alertPeriodDetails, /dash_period/);
+    assert.doesNotMatch(alertPeriodDetails, /sessions/);
+    assert.doesNotMatch(alertPeriodDetails, /dash_uv_all/);
+    const alertDayPlan = await d1.prepare(`EXPLAIN QUERY PLAN ${ALERT_DAY_SQL}`)
+      .bind(SITE, T0, T1).all<{ detail: string }>();
+    const alertDayDetails = alertDayPlan.results.map((r) => r.detail).join('\n');
+    assert.match(alertDayDetails, /dash_site_day/);
+    assert.doesNotMatch(alertDayDetails, /sessions/);
+    assert.doesNotMatch(alertDayDetails, /dash_uv_all/);
+    const alertHourPlan = await d1.prepare(`EXPLAIN QUERY PLAN ${ALERT_HOUR_SQL}`)
+      .bind(SITE, T0, NOW).all<{ detail: string }>();
+    assert.match(alertHourPlan.results.map((r) => r.detail).join('\n'), /dash_site_hour/);
+    assert.doesNotMatch(alertHourPlan.results.map((r) => r.detail).join('\n'), /sessions/);
+    const alertSrcDay = await d1.prepare(`EXPLAIN QUERY PLAN ${ALERT_SOURCE_DAY_SQL}`)
+      .bind(SITE, T0, T1).all<{ detail: string }>();
+    const alertSrcDayDetails = alertSrcDay.results.map((r) => r.detail).join('\n');
+    assert.match(alertSrcDayDetails, /dash_alert_source_day/);
+    assert.doesNotMatch(alertSrcDayDetails, /sessions/);
+    const alertSrcHour = await d1.prepare(`EXPLAIN QUERY PLAN ${ALERT_SOURCE_HOUR_SQL}`)
+      .bind(SITE, T0, NOW).all<{ detail: string }>();
+    assert.match(alertSrcHour.results.map((r) => r.detail).join('\n'), /dash_alert_source_hour/);
+    assert.doesNotMatch(alertSrcHour.results.map((r) => r.detail).join('\n'), /sessions/);
+    const cronSess = await d1.prepare(`EXPLAIN QUERY PLAN ${ALERT_SESS_HOUR_SQL}`)
+      .bind(SITE, T0, T0 + HOUR_MS).all<{ detail: string }>();
+    assert.match(cronSess.results.map((r) => r.detail).join('\n'), /idx_sess_site/);
+    const cronSrc = await d1.prepare(`EXPLAIN QUERY PLAN ${ALERT_SOURCE_HOUR_INSERT_SQL}`)
+      .bind(SITE, T0, SITE, T0, T0 + HOUR_MS).all<{ detail: string }>();
+    assert.match(cronSrc.results.map((r) => r.detail).join('\n'), /idx_sess_site/);
+    const alertFn = src.slice(src.indexOf('export async function alertStatsFromSummary'));
+    assert.doesNotMatch(alertFn, /FROM sessions/);
+    assert.doesNotMatch(alertFn, /dash_uv_all_/);
   });
 
   it('stores today on dash_period so unfiltered totals do not scan visitor-hour rows', async () => {
@@ -693,6 +729,11 @@ describe('generated report SQL on node:sqlite', () => {
     const src = readFileSync(new URL('./dash-summary.ts', import.meta.url), 'utf8');
     assert.match(src, /FROM dash_flag_hour/);
     assert.match(src, /FROM dash_site_day/);
+    assert.match(src, /ALERT_PERIOD_SQL/);
+    const cube = sqlite.prepare(
+      'SELECT visitors_all, sessions_all, single_page_all FROM dash_period WHERE site_id=? AND kind=?',
+    ).get(SITE, 'today') as { visitors_all: number; sessions_all: number; single_page_all: number };
+    assert.ok(cube.sessions_all > 0);
   });
 
   it('keeps the 24h cube at :00 before the :05 cron', async () => {

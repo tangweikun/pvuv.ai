@@ -274,6 +274,8 @@ CREATE TABLE dash_site_hour (
   duration_n INTEGER NOT NULL DEFAULT 0, duration_sum INTEGER,
   visitors INTEGER NOT NULL DEFAULT 0, converted_visitors INTEGER NOT NULL DEFAULT 0,
   engage_n INTEGER NOT NULL DEFAULT 0, engage_sum INTEGER,
+  visitors_all INTEGER NOT NULL DEFAULT 0, sessions_all INTEGER NOT NULL DEFAULT 0,
+  single_page_all INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER, PRIMARY KEY (site_id, hour_ts)
 );
 CREATE TABLE dash_uv_hour (
@@ -352,8 +354,18 @@ CREATE TABLE dash_site_day (
   bounce_n INTEGER NOT NULL DEFAULT 0, bounce_sum INTEGER NOT NULL DEFAULT 0,
   duration_n INTEGER NOT NULL DEFAULT 0, duration_sum INTEGER,
   visitors INTEGER NOT NULL DEFAULT 0, converted_visitors INTEGER NOT NULL DEFAULT 0,
-  engage_n INTEGER NOT NULL DEFAULT 0, engage_sum INTEGER, updated_at INTEGER,
+  engage_n INTEGER NOT NULL DEFAULT 0, engage_sum INTEGER,
+  visitors_all INTEGER NOT NULL DEFAULT 0, sessions_all INTEGER NOT NULL DEFAULT 0,
+  single_page_all INTEGER NOT NULL DEFAULT 0, updated_at INTEGER,
   PRIMARY KEY (site_id, day_ts)
+);
+CREATE TABLE dash_alert_source_hour (
+  site_id TEXT NOT NULL, hour_ts INTEGER NOT NULL, source TEXT NOT NULL,
+  n INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (site_id, hour_ts, source)
+);
+CREATE TABLE dash_alert_source_day (
+  site_id TEXT NOT NULL, day_ts INTEGER NOT NULL, source TEXT NOT NULL,
+  n INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (site_id, day_ts, source)
 );
 CREATE TABLE dash_period (
   site_id TEXT NOT NULL, kind TEXT NOT NULL, start_ts INTEGER NOT NULL, end_ts INTEGER NOT NULL,
@@ -365,7 +377,12 @@ CREATE TABLE dash_period (
   bounce_n INTEGER NOT NULL DEFAULT 0, bounce_sum INTEGER NOT NULL DEFAULT 0,
   duration_n INTEGER NOT NULL DEFAULT 0, duration_sum INTEGER,
   visitors INTEGER NOT NULL DEFAULT 0, converted_visitors INTEGER NOT NULL DEFAULT 0,
-  engage_n INTEGER NOT NULL DEFAULT 0, engage_sum INTEGER, updated_at INTEGER,
+  engage_n INTEGER NOT NULL DEFAULT 0, engage_sum INTEGER,
+  dc INTEGER NOT NULL DEFAULT 0, zero INTEGER NOT NULL DEFAULT 0,
+  fake INTEGER NOT NULL DEFAULT 0, search_ref INTEGER NOT NULL DEFAULT 0,
+  visitors_all INTEGER NOT NULL DEFAULT 0, sessions_all INTEGER NOT NULL DEFAULT 0,
+  single_page_all INTEGER NOT NULL DEFAULT 0, alert_source TEXT,
+  alert_source_n INTEGER NOT NULL DEFAULT 0, updated_at INTEGER,
   PRIMARY KEY (site_id, kind)
 );
 CREATE TABLE dash_period_dim (

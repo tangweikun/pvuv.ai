@@ -206,12 +206,15 @@ hours fill up to 22 per later run (`period=24h` needs the 25h window; 7d/30d
 need history hours before those cubes exist). Closed hours remain readable
 between `:00` and `:05`. Rows older than 40 days are deleted; visitor-hour
 grains keep 25 hours. Numbers can lag until the next `:05` cron (up to
-~65 minutes). Unfiltered quality and alerts read `dash_site_*`,
-`dash_flag_hour`, and `dash_uv_all_*` (all-verdict UV, including bots).
-Alert bounce and source concentration still use `sessions.started_at`,
-matching 4689980. 7d/30d quality no longer scans raw pageviews once those
-hours exist. 24h cubes remain readable between `:00` and `:05`. Do not
-enable D1 paid add-ons for this.
+~65 minutes). Unfiltered quality reads `dash_site_*` and `dash_flag_hour`.
+Unfiltered alerts read `dash_period` (preset cards) or a SUM of
+`dash_site_day` / `dash_alert_source_*` (at most ~30 day rows). Cron
+pre-aggregates all-verdict `visitors_all`, `sessions_all`,
+`single_page_all`, and top source from `sessions.started_at`, including
+bots, matching 4689980 except hourly lag. Dashboard alert reads do not
+scan `sessions` or per-visitor UV grains. 7d/30d quality no longer scans
+raw pageviews once those hours exist. 24h cubes remain readable between
+`:00` and `:05`. Do not enable D1 paid add-ons for this.
 
 ### D1 read replication (dashboard reads)
 

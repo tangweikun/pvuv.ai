@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS dash_site_hour (
   converted_visitors INTEGER NOT NULL DEFAULT 0,
   engage_n        INTEGER NOT NULL DEFAULT 0,
   engage_sum      INTEGER,
+  visitors_all    INTEGER NOT NULL DEFAULT 0,
+  sessions_all    INTEGER NOT NULL DEFAULT 0,
+  single_page_all INTEGER NOT NULL DEFAULT 0,
   updated_at      INTEGER,
   PRIMARY KEY (site_id, hour_ts)
 );
@@ -228,8 +231,27 @@ CREATE TABLE IF NOT EXISTS dash_site_day (
   converted_visitors INTEGER NOT NULL DEFAULT 0,
   engage_n           INTEGER NOT NULL DEFAULT 0,
   engage_sum         INTEGER,
+  visitors_all       INTEGER NOT NULL DEFAULT 0,
+  sessions_all       INTEGER NOT NULL DEFAULT 0,
+  single_page_all    INTEGER NOT NULL DEFAULT 0,
   updated_at         INTEGER,
   PRIMARY KEY (site_id, day_ts)
+);
+
+-- All-verdict session counts by source (sessions.started_at), including bots.
+CREATE TABLE IF NOT EXISTS dash_alert_source_hour (
+  site_id  TEXT NOT NULL,
+  hour_ts  INTEGER NOT NULL,
+  source   TEXT NOT NULL,
+  n        INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (site_id, hour_ts, source)
+);
+CREATE TABLE IF NOT EXISTS dash_alert_source_day (
+  site_id  TEXT NOT NULL,
+  day_ts   INTEGER NOT NULL,
+  source   TEXT NOT NULL,
+  n        INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (site_id, day_ts, source)
 );
 
 CREATE TABLE IF NOT EXISTS dash_period (
@@ -256,6 +278,15 @@ CREATE TABLE IF NOT EXISTS dash_period (
   converted_visitors INTEGER NOT NULL DEFAULT 0,
   engage_n           INTEGER NOT NULL DEFAULT 0,
   engage_sum         INTEGER,
+  dc                 INTEGER NOT NULL DEFAULT 0,
+  zero               INTEGER NOT NULL DEFAULT 0,
+  fake               INTEGER NOT NULL DEFAULT 0,
+  search_ref         INTEGER NOT NULL DEFAULT 0,
+  visitors_all       INTEGER NOT NULL DEFAULT 0,
+  sessions_all       INTEGER NOT NULL DEFAULT 0,
+  single_page_all    INTEGER NOT NULL DEFAULT 0,
+  alert_source       TEXT,
+  alert_source_n     INTEGER NOT NULL DEFAULT 0,
   updated_at         INTEGER,
   PRIMARY KEY (site_id, kind)
 );

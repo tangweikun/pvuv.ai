@@ -9,7 +9,9 @@
  * kind+'*' then swap in one transaction. Calendar cards read dash_period /
  * dash_period_dim / dash_site_day / dash_site_hour, not visitor-hour grains.
  * 00:00–00:04 UTC today falls back to live (small). Rolling 24h uses an
- * hour-aligned cube when coverage exists.
+ * hour-aligned cube when coverage exists. Unfiltered alerts read dash_period
+ * (or SUM of dash_site_day / dash_alert_source_*) — cron stores all-verdict
+ * visitors_all / sessions_all / single_page_all keyed by sessions.started_at.
  */
 
 import { monthSuffix, eventsTableName, RESERVED_EVENTS_SQL } from '../../../shared/events';
@@ -131,7 +133,7 @@ async function existingEventTables(db: D1Database): Promise<Set<string>> {
 
 async function dashTablesReady(db: D1Database): Promise<boolean> {
   const row = await db.prepare(
-    "SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='dash_site_hour'",
+    "SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='dash_alert_source_hour'",
   ).first<{ ok: number }>();
   return !!row;
 }
@@ -186,6 +188,11 @@ export const DASH_UV_DAY_FROM_HOUR_SQL =
   'INSERT OR IGNORE INTO dash_uv_day (site_id, day_ts, visitor_id) SELECT site_id, ?, visitor_id FROM dash_uv_hour WHERE site_id=? AND hour_ts=?';
 export const DASH_UV_ALL_DAY_FROM_HOUR_SQL =
   'INSERT OR IGNORE INTO dash_uv_all_day (site_id, day_ts, visitor_id) SELECT site_id, ?, visitor_id FROM dash_uv_all_hour WHERE site_id=? AND hour_ts=?';
+/** Cron-only: one local hour of sessions.started_at via idx_sess_site. */
+export const ALERT_SESS_HOUR_SQL =
+  'SELECT COUNT(*) AS sessions_all, COALESCE(SUM(pageviews<=1),0) AS single_page_all FROM sessions INDEXED BY idx_sess_site WHERE site_id=? AND started_at>=? AND started_at<?';
+export const ALERT_SOURCE_HOUR_INSERT_SQL =
+  'INSERT INTO dash_alert_source_hour (site_id, hour_ts, source, n) SELECT ?, ?, source, COUNT(*) FROM sessions INDEXED BY idx_sess_site WHERE site_id=? AND started_at>=? AND started_at<? AND source IS NOT NULL GROUP BY source';
 export const DASH_DIM_UV_DAY_FROM_HOUR_SQL =
   'INSERT OR IGNORE INTO dash_dim_uv_day (site_id, dim, day_ts, key, visitor_id) SELECT site_id, dim, ?, key, visitor_id FROM dash_dim_uv INDEXED BY idx_dash_dim_uv_site_hour WHERE site_id=? AND hour_ts=?';
 export const CUBE_KINDS = ['today', 'yesterday', '7d', '30d', '24h'] as const;
@@ -575,9 +582,37 @@ async function refreshWindow(
           WHERE e.site_id=dash_site_hour.site_id AND e.hour_ts=dash_site_hour.hour_ts
           GROUP BY session_id HAVING SUM(dwell_ms) IS NOT NULL
         )
-      )
+      ),
+      visitors_all=COALESCE((
+        SELECT COUNT(*) FROM dash_uv_all_hour u
+        WHERE u.site_id=dash_site_hour.site_id AND u.hour_ts=dash_site_hour.hour_ts
+      ),0)
     WHERE site_id=? AND hour_ts>=? AND hour_ts<=?
   `).bind(siteId, hourLo, hourHi));
+
+  stmts.push(db.prepare(
+    'DELETE FROM dash_alert_source_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<=?',
+  ).bind(siteId, hourLo, hourHi));
+  for (const h of hours) {
+    stmts.push(db.prepare(`
+      UPDATE dash_site_hour SET
+        sessions_all=COALESCE((
+          SELECT COUNT(*) FROM sessions INDEXED BY idx_sess_site
+          WHERE site_id=? AND started_at>=? AND started_at<?
+        ),0),
+        single_page_all=COALESCE((
+          SELECT SUM(pageviews<=1) FROM sessions INDEXED BY idx_sess_site
+          WHERE site_id=? AND started_at>=? AND started_at<?
+        ),0)
+      WHERE site_id=? AND hour_ts=?
+    `).bind(
+      siteId, h.start, h.end,
+      siteId, h.start, h.end,
+      siteId, h.hour_ts,
+    ));
+    stmts.push(db.prepare(ALERT_SOURCE_HOUR_INSERT_SQL)
+      .bind(siteId, h.hour_ts, siteId, h.start, h.end));
+  }
 
   const uvCutoff = now - UV_HOUR_RETENTION_MS;
   for (const h of hours) {
@@ -622,21 +657,24 @@ async function rebuildRecentDayUv(
           SELECT visitor_id FROM dash_uv_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<?
         )
     `).bind(siteId, dayTs, siteId, span.startTs, hi).all<{ visitor_id: string }>();
-    await deleteStaleUvDay(db, 'dash_uv_day', 'dash_uv_hour', siteId, dayTs, span.startTs, hi);
-    await deleteStaleUvDay(db, 'dash_uv_all_day', 'dash_uv_all_hour', siteId, dayTs, span.startTs, hi);
-    if (!staleDim.results.length) continue;
-    const ids = staleDim.results.map((r) => r.visitor_id);
-    const CHUNK = 40;
-    const del: D1PreparedStatement[] = [];
-    for (let i = 0; i < ids.length; i += CHUNK) {
-      const part = ids.slice(i, i + CHUNK);
-      const ph = part.map(() => '?').join(',');
-      del.push(db.prepare(
-        `DELETE FROM dash_dim_uv_day INDEXED BY idx_dash_dim_uv_day_vis
-         WHERE site_id=? AND day_ts=? AND visitor_id IN (${ph})`,
-      ).bind(siteId, dayTs, ...part));
+    if (staleDim.results.length) {
+      const ids = staleDim.results.map((r) => r.visitor_id);
+      const CHUNK = 40;
+      const del: D1PreparedStatement[] = [];
+      for (let i = 0; i < ids.length; i += CHUNK) {
+        const part = ids.slice(i, i + CHUNK);
+        const ph = part.map(() => '?').join(',');
+        del.push(db.prepare(
+          `DELETE FROM dash_uv_day WHERE site_id=? AND day_ts=? AND visitor_id IN (${ph})`,
+        ).bind(siteId, dayTs, ...part));
+        del.push(db.prepare(
+          `DELETE FROM dash_dim_uv_day INDEXED BY idx_dash_dim_uv_day_vis
+           WHERE site_id=? AND day_ts=? AND visitor_id IN (${ph})`,
+        ).bind(siteId, dayTs, ...part));
+      }
+      await runBatch(db, del);
     }
-    await runBatch(db, del);
+    await deleteStaleUvDay(db, 'dash_uv_all_day', 'dash_uv_all_hour', siteId, dayTs, span.startTs, hi);
   }
 }
 
@@ -677,7 +715,8 @@ async function upsertSiteDays(
         site_id, day_ts, pageviews, events, conversions, revenue_usd, revenue_events,
         clean, suspect, bot, crawler, dc, zero, fake, search_ref,
         visits, single_page, bounce_n, bounce_sum, duration_n, duration_sum,
-        visitors, converted_visitors, engage_n, engage_sum, updated_at
+        visitors, converted_visitors, engage_n, engage_sum,
+        visitors_all, sessions_all, single_page_all, updated_at
       )
       SELECT ?, ?,
         COALESCE((SELECT SUM(pageviews) FROM dash_site_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<?),0),
@@ -711,6 +750,9 @@ async function upsertSiteDays(
           WHERE site_id=? AND hour_ts>=? AND hour_ts<?
           GROUP BY session_id HAVING SUM(dwell_ms) IS NOT NULL
         )),
+        COALESCE((SELECT COUNT(*) FROM dash_uv_all_day WHERE site_id=? AND day_ts=?),0),
+        COALESCE((SELECT SUM(sessions_all) FROM dash_site_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<?),0),
+        COALESCE((SELECT SUM(single_page_all) FROM dash_site_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<?),0),
         ?
     `).bind(
       siteId, span.startTs,
@@ -725,10 +767,30 @@ async function upsertSiteDays(
       siteId, span.startTs,
       siteId, span.startTs, dStop,
       siteId, span.startTs, dStop,
+      siteId, span.startTs,
+      siteId, span.startTs, dStop,
+      siteId, span.startTs, dStop,
       now,
     );
   });
+  const srcStmts = days.flatMap((dayTs) => {
+    const y = localYMD(dayTs, tz);
+    const span = localDaySpan(tz, y.y, y.m0, y.d);
+    const dStop = Math.min(span.endTs, now + 1);
+    return [
+      db.prepare('DELETE FROM dash_alert_source_day WHERE site_id=? AND day_ts=?')
+        .bind(siteId, span.startTs),
+      db.prepare(`
+        INSERT INTO dash_alert_source_day (site_id, day_ts, source, n)
+        SELECT ?, ?, source, SUM(n)
+        FROM dash_alert_source_hour
+        WHERE site_id=? AND hour_ts>=? AND hour_ts<?
+        GROUP BY source
+      `).bind(siteId, span.startTs, siteId, span.startTs, dStop),
+    ];
+  });
   if (stmts.length) await runBatch(db, stmts);
+  if (srcStmts.length) await runBatch(db, srcStmts);
 }
 
 async function pruneDash(db: D1Database, siteId: string, now: number): Promise<void> {
@@ -746,6 +808,8 @@ async function pruneDash(db: D1Database, siteId: string, now: number): Promise<v
     ).bind(siteId, uvCutoff),
     db.prepare('DELETE FROM dash_engage_hour WHERE site_id=? AND hour_ts<?').bind(siteId, cutoff),
     db.prepare('DELETE FROM dash_flag_hour WHERE site_id=? AND hour_ts<?').bind(siteId, cutoff),
+    db.prepare('DELETE FROM dash_alert_source_hour WHERE site_id=? AND hour_ts<?').bind(siteId, cutoff),
+    db.prepare('DELETE FROM dash_alert_source_day WHERE site_id=? AND day_ts<?').bind(siteId, cutoff),
     db.prepare('DELETE FROM dash_visit WHERE site_id=? AND last<?').bind(siteId, cutoff),
     db.prepare('DELETE FROM dash_uv_day WHERE site_id=? AND day_ts<?').bind(siteId, cutoff),
     db.prepare('DELETE FROM dash_uv_all_day WHERE site_id=? AND day_ts<?').bind(siteId, cutoff),
@@ -960,7 +1024,9 @@ async function rebuildCubes(
         INSERT OR REPLACE INTO dash_period (
           site_id, kind, start_ts, end_ts, pageviews, events, conversions, revenue_usd, revenue_events,
           clean, suspect, bot, crawler, visits, single_page, bounce_n, bounce_sum, duration_n, duration_sum,
-          visitors, converted_visitors, engage_n, engage_sum, updated_at
+          visitors, converted_visitors, engage_n, engage_sum,
+          dc, zero, fake, search_ref, visitors_all, sessions_all, single_page_all,
+          alert_source, alert_source_n, updated_at
         )
         SELECT ?, ?, ?, ?,
           COALESCE(d.pageviews,0), COALESCE(d.events,0), COALESCE(d.conversions,0), d.revenue_usd,
@@ -984,11 +1050,27 @@ async function rebuildCubes(
             WHERE site_id=? AND hour_ts>=? AND hour_ts<?
             GROUP BY session_id HAVING SUM(dwell_ms) IS NOT NULL
           )),
+          COALESCE(d.dc,0), COALESCE(d.zero,0), COALESCE(d.fake,0), COALESCE(d.search_ref,0),
+          COALESCE((SELECT COUNT(DISTINCT visitor_id) FROM ${range.calendar ? 'dash_uv_all_day' : 'dash_uv_all_hour'}
+            WHERE site_id=? AND ${uvCol}>=? AND ${uvCol}<?),0),
+          COALESCE((SELECT SUM(sessions_all) FROM ${siteTable} WHERE site_id=? AND ${siteCol}>=? AND ${siteCol}<?),0),
+          COALESCE((SELECT SUM(single_page_all) FROM ${siteTable} WHERE site_id=? AND ${siteCol}>=? AND ${siteCol}<?),0),
+          (SELECT source FROM (
+            SELECT source, SUM(n) AS n FROM ${range.calendar ? 'dash_alert_source_day' : 'dash_alert_source_hour'}
+            WHERE site_id=? AND ${range.calendar ? 'day_ts' : 'hour_ts'}>=? AND ${range.calendar ? 'day_ts' : 'hour_ts'}<?
+            GROUP BY source ORDER BY n DESC LIMIT 1
+          )),
+          COALESCE((SELECT n FROM (
+            SELECT SUM(n) AS n FROM ${range.calendar ? 'dash_alert_source_day' : 'dash_alert_source_hour'}
+            WHERE site_id=? AND ${range.calendar ? 'day_ts' : 'hour_ts'}>=? AND ${range.calendar ? 'day_ts' : 'hour_ts'}<?
+            GROUP BY source ORDER BY n DESC LIMIT 1
+          )),0),
           ?
         FROM (
           SELECT SUM(pageviews) AS pageviews, SUM(events) AS events, SUM(conversions) AS conversions,
             SUM(revenue_usd) AS revenue_usd, SUM(revenue_events) AS revenue_events,
-            SUM(clean) AS clean, SUM(suspect) AS suspect, SUM(bot) AS bot, SUM(crawler) AS crawler
+            SUM(clean) AS clean, SUM(suspect) AS suspect, SUM(bot) AS bot, SUM(crawler) AS crawler,
+            SUM(dc) AS dc, SUM(zero) AS zero, SUM(fake) AS fake, SUM(search_ref) AS search_ref
           FROM ${siteTable} WHERE site_id=? AND ${siteCol}>=? AND ${siteCol}<?
         ) d
       `).bind(
@@ -1003,6 +1085,11 @@ async function rebuildCubes(
         siteId, startTs, uvHi,
         siteId, startTs, stop,
         siteId, startTs, stop,
+        siteId, startTs, uvHi,
+        siteId, startTs, uvHi,
+        siteId, startTs, uvHi,
+        siteId, startTs, uvHi,
+        siteId, startTs, uvHi,
         now,
         siteId, startTs, uvHi,
       ),
@@ -1688,55 +1775,75 @@ export type AlertSummaryStats = {
   top_source: { key: string; n: number } | null;
 };
 
-export const ALERT_SESS_SQL =
-  'SELECT COUNT(*) AS sessions, ROUND(AVG(CASE WHEN pageviews <= 1 THEN 1.0 ELSE 0.0 END), 4) AS bounce_rate_single FROM sessions INDEXED BY idx_sess_site WHERE site_id=? AND started_at>=? AND started_at<?';
-export const ALERT_TOP_SOURCE_SQL =
-  'SELECT source AS key, COUNT(*) AS n FROM sessions INDEXED BY idx_sess_site WHERE site_id=? AND started_at>=? AND started_at<? AND source IS NOT NULL GROUP BY source ORDER BY n DESC LIMIT 1';
+export const ALERT_PERIOD_SQL =
+  `SELECT start_ts, COALESCE(clean+suspect+bot+crawler,0) AS pv, COALESCE(visitors_all,0) AS uv,
+          COALESCE(sessions_all,0) AS sessions, COALESCE(single_page_all,0) AS single_page_all,
+          CASE WHEN COALESCE(sessions_all,0)>0 THEN ROUND(single_page_all*1.0/sessions_all, 4) END AS bounce_rate_single,
+          COALESCE(suspect,0) AS suspect_count, COALESCE(bot,0) AS bot_count,
+          COALESCE(dc,0) AS dc, COALESCE(zero,0) AS zero, COALESCE(fake,0) AS fake,
+          COALESCE(search_ref,0) AS search_ref, alert_source, COALESCE(alert_source_n,0) AS alert_source_n
+   FROM dash_period WHERE site_id=? AND kind=?`;
+export const ALERT_DAY_SQL =
+  `SELECT COALESCE(SUM(clean+suspect+bot+crawler),0) AS pv, COALESCE(SUM(visitors_all),0) AS uv,
+          COALESCE(SUM(sessions_all),0) AS sessions, COALESCE(SUM(single_page_all),0) AS single_page_all,
+          CASE WHEN COALESCE(SUM(sessions_all),0)>0 THEN ROUND(SUM(single_page_all)*1.0/SUM(sessions_all), 4) END AS bounce_rate_single,
+          COALESCE(SUM(suspect),0) AS suspect_count, COALESCE(SUM(bot),0) AS bot_count,
+          COALESCE(SUM(dc),0) AS dc, COALESCE(SUM(zero),0) AS zero,
+          COALESCE(SUM(fake),0) AS fake, COALESCE(SUM(search_ref),0) AS search_ref
+   FROM dash_site_day WHERE site_id=? AND day_ts>=? AND day_ts<?`;
+export const ALERT_HOUR_SQL =
+  `SELECT COALESCE(SUM(clean+suspect+bot+crawler),0) AS pv, COALESCE(SUM(visitors_all),0) AS uv,
+          COALESCE(SUM(sessions_all),0) AS sessions, COALESCE(SUM(single_page_all),0) AS single_page_all,
+          CASE WHEN COALESCE(SUM(sessions_all),0)>0 THEN ROUND(SUM(single_page_all)*1.0/SUM(sessions_all), 4) END AS bounce_rate_single,
+          COALESCE(SUM(suspect),0) AS suspect_count, COALESCE(SUM(bot),0) AS bot_count,
+          COALESCE(SUM(dc),0) AS dc, COALESCE(SUM(zero),0) AS zero,
+          COALESCE(SUM(fake),0) AS fake, COALESCE(SUM(search_ref),0) AS search_ref
+   FROM dash_site_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<?`;
+export const ALERT_SOURCE_DAY_SQL =
+  'SELECT source AS key, SUM(n) AS n FROM dash_alert_source_day WHERE site_id=? AND day_ts>=? AND day_ts<? GROUP BY source ORDER BY n DESC LIMIT 1';
+export const ALERT_SOURCE_HOUR_SQL =
+  'SELECT source AS key, SUM(n) AS n FROM dash_alert_source_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<? GROUP BY source ORDER BY n DESC LIMIT 1';
+
+type AlertAggRow = {
+  pv: number; uv: number; sessions: number; bounce_rate_single: number | null;
+  suspect_count: number; bot_count: number;
+  dc: number; zero: number; fake: number; search_ref: number;
+  alert_source?: string | null; alert_source_n?: number; start_ts?: number;
+};
+
+function toAlertStats(
+  row: AlertAggRow, top?: { key: string; n: number } | null,
+): AlertSummaryStats {
+  const fromCube = top === undefined
+    && row.alert_source != null && (row.alert_source_n ?? 0) > 0;
+  return {
+    pv: row.pv, uv: row.uv, sessions: row.sessions,
+    suspect_count: row.suspect_count, bot_count: row.bot_count,
+    dc: row.dc, zero: row.zero, fake: row.fake, search_ref: row.search_ref,
+    bounce_rate_single: row.bounce_rate_single,
+    top_source: top !== undefined
+      ? (top ?? null)
+      : (fromCube ? { key: row.alert_source!, n: row.alert_source_n! } : null),
+  };
+}
 
 export async function alertStatsFromSummary(
   db: D1Database, siteId: string, period: Period,
 ): Promise<AlertSummaryStats | null> {
   if (!await summaryCoverageOk(db, siteId, period)) return null;
+  const kind = period.preset && (CUBE_KINDS as readonly string[]).includes(period.preset)
+    ? period.preset : null;
+  if (kind) {
+    const cube = await db.prepare(ALERT_PERIOD_SQL)
+      .bind(siteId, kind).first<AlertAggRow>();
+    if (cube && cubeWindowMatches(kind, cube.start_ts ?? 0, period)) return toAlertStats(cube);
+  }
   const stop = Math.min(period.endTs, period.now + 1);
   const cal = !period.subDay;
-  const grain = cal ? 'dash_site_day' : 'dash_site_hour';
-  const col = cal ? 'day_ts' : 'hour_ts';
-  const agg = await db.prepare(`
-    SELECT COALESCE(SUM(clean+suspect+bot+crawler),0) AS pv,
-           COALESCE(SUM(suspect),0) AS suspect_count, COALESCE(SUM(bot),0) AS bot_count,
-           COALESCE(SUM(dc),0) AS dc, COALESCE(SUM(zero),0) AS zero,
-           COALESCE(SUM(fake),0) AS fake, COALESCE(SUM(search_ref),0) AS search_ref
-    FROM ${grain} WHERE site_id=? AND ${col}>=? AND ${col}<?
-  `).bind(siteId, period.startTs, stop).first<{
-    pv: number; suspect_count: number; bot_count: number;
-    dc: number; zero: number; fake: number; search_ref: number;
-  }>();
-  // Same visitor universe as 4689980 eventsSiteAgg: every pageview visitor,
-  // including bot/crawler. Calendar COUNT(*) of dash_uv_all_day is exact for
-  // one day and a sum of daily UVs for 7d/30d (hybrid overcount).
-  const uvRow = cal
-    ? await db.prepare(
-      'SELECT COUNT(*) AS n FROM dash_uv_all_day WHERE site_id=? AND day_ts>=? AND day_ts<?',
-    ).bind(siteId, period.startTs, stop).first<{ n: number }>()
-    : await db.prepare(
-      'SELECT COUNT(DISTINCT visitor_id) AS n FROM dash_uv_all_hour WHERE site_id=? AND hour_ts>=? AND hour_ts<?',
-    ).bind(siteId, period.startTs, stop).first<{ n: number }>();
-  const sess = await db.prepare(ALERT_SESS_SQL)
-    .bind(siteId, period.startTs, period.endTs).first<{ sessions: number; bounce_rate_single: number | null }>();
-  const top = await db.prepare(ALERT_TOP_SOURCE_SQL)
-    .bind(siteId, period.startTs, period.endTs).first<{ key: string; n: number }>();
-  const n = sess?.sessions ?? 0;
-  return {
-    pv: agg?.pv ?? 0,
-    uv: uvRow?.n ?? 0,
-    sessions: n,
-    suspect_count: agg?.suspect_count ?? 0,
-    bot_count: agg?.bot_count ?? 0,
-    dc: agg?.dc ?? 0,
-    zero: agg?.zero ?? 0,
-    fake: agg?.fake ?? 0,
-    search_ref: agg?.search_ref ?? 0,
-    bounce_rate_single: sess?.bounce_rate_single ?? null,
-    top_source: top ?? null,
-  };
+  const agg = await db.prepare(cal ? ALERT_DAY_SQL : ALERT_HOUR_SQL)
+    .bind(siteId, period.startTs, stop).first<AlertAggRow>();
+  const top = await db.prepare(cal ? ALERT_SOURCE_DAY_SQL : ALERT_SOURCE_HOUR_SQL)
+    .bind(siteId, period.startTs, stop).first<{ key: string; n: number }>();
+  if (!agg) return null;
+  return toAlertStats(agg, top);
 }

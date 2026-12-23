@@ -83,9 +83,13 @@ breaking changes, always with a D1 migration and upgrade notes in
   stale-visitor delete, not a full-day rewrite. 24h/7d cubes rebuild once
   their hours are covered (only 30d skips while many history gaps remain).
   24h cubes stay readable at `:00`–`:05` via the previous hour. Unfiltered
-  quality and alerts read `dash_site_*` / `dash_flag_hour` / `dash_uv_all_*`
-  and `sessions.started_at` (including bots, matching 4689980) instead of
-  raw events. `pruneDash` deletes exact staging kinds, not `kind LIKE '%*'`.
+  quality reads `dash_site_*` / `dash_flag_hour`. Unfiltered alerts read
+  `dash_period` (or a SUM of at most 30 `dash_site_day` rows plus
+  `dash_alert_source_*`): cron stores all-verdict `visitors_all` /
+  `sessions_all` / `single_page_all` and per-source session counts keyed by
+  `sessions.started_at`, including bots, matching 4689980 except hourly lag.
+  Dashboard alert SELECTs do not scan `sessions` or `dash_uv_all_*`.
+  `pruneDash` deletes exact staging kinds, not `kind LIKE '%*'`.
 - Dashboard loads fetch overview first, then the chart and primary cards,
   then country/browser/goals, then quality and alerts (`insightsReady`
   waits for that third wave, not only for page).
