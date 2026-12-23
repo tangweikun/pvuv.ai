@@ -643,6 +643,75 @@ export type SummaryBreakdownRaw = {
   time_on_page?: number; scroll_depth?: number; exit_pageviews?: number;
 };
 
+const DIM_LIVE: Record<string, { keySql: string; extra?: string; join?: 'session' | 'visit' }> = {
+  page: { keySql: 't.path' },
+  browser: { keySql: "COALESCE(t.browser,'(unknown)')" },
+  os: { keySql: "COALESCE(t.os,'(unknown)')" },
+  region: { keySql: "COALESCE(t.region,'(unknown)')" },
+  city: { keySql: "COALESCE(t.city,'(unknown)')" },
+  utm_source: { keySql: "COALESCE(t.utm_source,'(unknown)')" },
+  utm_term: { keySql: "COALESCE(t.utm_term,'(unknown)')" },
+  utm_content: { keySql: "COALESCE(t.utm_content,'(unknown)')" },
+  ft_source: { keySql: 't.ft_source' },
+  ft_medium: { keySql: 't.ft_medium' },
+  ft_campaign: { keySql: 't.ft_campaign' },
+  goal: { keySql: 't.event', extra: CONVERSION },
+  source: { keySql: "COALESCE(s.source,'(direct)')", join: 'session' },
+  channel: { keySql: "COALESCE(s.channel,'(unknown)')", join: 'session' },
+  referrer: { keySql: "COALESCE(NULLIF(s.referrer,''),'(none)')", join: 'session' },
+  utm_campaign: { keySql: 's.campaign', join: 'session' },
+  utm_medium: { keySql: 's.medium', join: 'session' },
+  country: { keySql: "COALESCE(s.country,'(unknown)')", join: 'session' },
+  device: { keySql: "COALESCE(s.device_type,'(unknown)')", join: 'session' },
+  entry_page: { keySql: 'v.entry', join: 'visit' },
+  exit_page: { keySql: 'v.exit', join: 'visit' },
+};
+
+async function liveEdgeDim(
+  db: D1Database, siteId: string, dim: string, start: number, end: number, existing: Set<string>,
+): Promise<{ uv: Map<string, string[]>; agg: Map<string, { pv: number; events: number; pv_clean: number; sales: number; total: number; revenue: number; currency: string | null }> }> {
+  const empty = { uv: new Map<string, string[]>(), agg: new Map<string, { pv: number; events: number; pv_clean: number; sales: number; total: number; revenue: number; currency: string | null }>() };
+  if (end <= start) return empty;
+  const spec = DIM_LIVE[dim];
+  if (!spec) return empty;
+  const tables = tablesForSpan(start, end, existing);
+  if (!tables.length) return empty;
+  const extra = spec.extra ? ` AND ${spec.extra}` : '';
+  const join = spec.join === 'session'
+    ? 'JOIN sessions s ON s.site_id=t.site_id AND s.session_id=t.session_id'
+    : spec.join === 'visit'
+      ? 'JOIN dash_visit v ON v.site_id=t.site_id AND v.session_id=t.session_id AND v.visit_no=0'
+      : '';
+  const parts = tables.map((table) => `
+    SELECT ${spec.keySql} AS key, t.visitor_id, t.event, t.verdict, t.revenue, t.revenue_usd, t.currency
+    ${siteTsFrom(table)} ${join}
+    WHERE t.site_id=? AND t.ts>=? AND t.ts<? AND ${ELIGIBLE}${extra}
+      AND ${spec.keySql} IS NOT NULL AND ${spec.keySql}<>''`);
+  const binds = tables.flatMap(() => [siteId, start, end]);
+  const pvSql = dim === 'goal' ? 'COUNT(*)' : "SUM(t.event='pageview')";
+  const agg = await db.prepare(`
+    SELECT key, COALESCE(${pvSql},0) AS pv, COUNT(*) AS events,
+      COALESCE(SUM(t.verdict NOT IN ('bot','crawler') AND ${dim === 'goal' ? '1' : "t.event='pageview'"}),0) AS pv_clean,
+      COUNT(t.revenue) AS sales, SUM(t.revenue) AS total, COALESCE(SUM(t.revenue_usd),0) AS revenue,
+      CASE WHEN COUNT(DISTINCT CASE WHEN t.revenue IS NOT NULL THEN UPPER(COALESCE(t.currency,'USD')) END)=1
+        THEN MAX(CASE WHEN t.revenue IS NOT NULL THEN UPPER(COALESCE(t.currency,'USD')) END) END AS currency
+    FROM (${parts.join(' UNION ALL ')}) t
+    GROUP BY key
+  `).bind(...binds).all<{ key: string; pv: number; events: number; pv_clean: number; sales: number; total: number; revenue: number; currency: string | null }>();
+  const uvRows = await db.prepare(`
+    SELECT key, visitor_id FROM (${parts.join(' UNION ALL ')}) t
+    WHERE t.visitor_id IS NOT NULL AND t.visitor_id<>''
+  `).bind(...binds).all<{ key: string; visitor_id: string }>();
+  const uv = new Map<string, string[]>();
+  for (const r of uvRows.results) {
+    const list = uv.get(r.key) ?? [];
+    list.push(r.visitor_id);
+    uv.set(r.key, list);
+  }
+  const aggMap = new Map(agg.results.map((r) => [r.key, r]));
+  return { uv, agg: aggMap };
+}
+
 export async function breakdownFromSummary(
   db: D1Database, siteId: string, dim: string, period: Period, limit: number,
 ): Promise<SummaryBreakdownRaw[] | null> {
@@ -653,21 +722,25 @@ export async function breakdownFromSummary(
   const current = localHourStart(stop - 1, tz);
   const summaryHours = period.subDay ? hours : [...hours, ...(hours.includes(current) ? [] : [current])]
     .filter((h) => h >= localHourStart(period.startTs, tz) && h <= current);
-  if (period.subDay) {
-    // Partial-hour edges would need a live scan per dim key; fall back so 24h
-    // matches 4689980 exactly rather than hour-aligning the edges.
-    const edges = partialHours(period.startTs, stop, tz);
-    if (edges.leading || edges.trailing) return null;
-  }
-  if (!summaryHours.length) return null;
-  const hourLo = Math.min(...summaryHours);
-  const hourHi = Math.max(...summaryHours);
+  const edges = period.subDay ? partialHours(period.startTs, stop, tz) : { leading: null, trailing: null };
+  if (!summaryHours.length && !edges.leading && !edges.trailing) return null;
+  const hourLo = summaryHours.length ? Math.min(...summaryHours) : current;
+  const hourHi = summaryHours.length ? Math.max(...summaryHours) : current;
+
+  const existing = await existingEventTables(db);
+  const lead = edges.leading ? await liveEdgeDim(db, siteId, dim, edges.leading.start, edges.leading.end, existing) : null;
+  const trail = edges.trailing ? await liveEdgeDim(db, siteId, dim, edges.trailing.start, edges.trailing.end, existing) : null;
+  const leadUv = edges.leading ? await liveEdgeStats(db, siteId, edges.leading.start, edges.leading.end, existing) : null;
+  const trailUv = edges.trailing ? await liveEdgeStats(db, siteId, edges.trailing.start, edges.trailing.end, existing) : null;
 
   const denomRow = await db.prepare(`
-    SELECT COUNT(DISTINCT visitor_id) AS n FROM dash_uv_hour
+    SELECT visitor_id FROM dash_uv_hour
     WHERE site_id=? AND hour_ts>=? AND hour_ts<=?
-  `).bind(siteId, hourLo, hourHi).first<{ n: number }>();
-  const denominator = denomRow?.n ?? 0;
+  `).bind(siteId, hourLo, hourHi).all<{ visitor_id: string }>();
+  const denomSet = new Set(denomRow.results.map((r) => r.visitor_id));
+  for (const id of leadUv?.visitor_ids ?? []) denomSet.add(id);
+  for (const id of trailUv?.visitor_ids ?? []) denomSet.add(id);
+  const denominator = denomSet.size;
 
   const eventRows = await db.prepare(`
     SELECT key,
@@ -683,12 +756,20 @@ export async function breakdownFromSummary(
   }>();
 
   const uvRows = await db.prepare(`
-    SELECT key, COUNT(DISTINCT visitor_id) AS uv
+    SELECT key, visitor_id
     FROM dash_dim_uv
     WHERE site_id=? AND dim=? AND hour_ts>=? AND hour_ts<=?
-    GROUP BY key
-  `).bind(siteId, dim, hourLo, hourHi).all<{ key: string; uv: number }>();
-  const uvByKey = new Map(uvRows.results.map((r) => [r.key, r.uv]));
+  `).bind(siteId, dim, hourLo, hourHi).all<{ key: string; visitor_id: string }>();
+  const uvSetByKey = new Map<string, Set<string>>();
+  const addUv = (key: string, id: string) => {
+    let set = uvSetByKey.get(key);
+    if (!set) { set = new Set(); uvSetByKey.set(key, set); }
+    set.add(id);
+  };
+  for (const r of uvRows.results) addUv(r.key, r.visitor_id);
+  for (const [key, ids] of lead?.uv ?? []) for (const id of ids) addUv(key, id);
+  for (const [key, ids] of trail?.uv ?? []) for (const id of ids) addUv(key, id);
+  const uvByKey = new Map([...uvSetByKey].map(([k, s]) => [k, s.size]));
 
   const includeVisits = ['page', 'entry_page', 'exit_page', 'source', 'channel', 'referrer', 'utm_campaign', 'utm_medium', 'country', 'device'].includes(dim);
   const visitKeySql: Record<string, string> = {
@@ -737,15 +818,28 @@ export async function breakdownFromSummary(
     exitPageviews = new Map(rows.results.map((r) => [r.key, r.views]));
   }
 
-  const keys = new Set([...eventRows.results.map((r) => r.key), ...uvByKey.keys()]);
+  const keys = new Set([
+    ...eventRows.results.map((r) => r.key),
+    ...uvByKey.keys(),
+    ...(lead ? lead.agg.keys() : []),
+    ...(trail ? trail.agg.keys() : []),
+  ]);
   const rows: SummaryBreakdownRaw[] = [];
   for (const key of keys) {
     const e = eventRows.results.find((r) => r.key === key);
+    const edgeA = lead?.agg.get(key);
+    const edgeB = trail?.agg.get(key);
+    const pv = (e?.pv ?? 0) + (edgeA?.pv ?? 0) + (edgeB?.pv ?? 0);
+    const events = (e?.events ?? 0) + (edgeA?.events ?? 0) + (edgeB?.events ?? 0);
+    const pv_clean = (e?.pv_clean ?? 0) + (edgeA?.pv_clean ?? 0) + (edgeB?.pv_clean ?? 0);
+    const sales = (e?.sales ?? 0) + (edgeA?.sales ?? 0) + (edgeB?.sales ?? 0);
+    const total = (e?.total ?? 0) + (edgeA?.total ?? 0) + (edgeB?.total ?? 0);
+    const revenue = (e?.revenue ?? 0) + (edgeA?.revenue ?? 0) + (edgeB?.revenue ?? 0);
     const uv = uvByKey.get(key) ?? 0;
     const v = visitByKey.get(key);
     rows.push({
-      key, uv, pv: e?.pv ?? 0, events: e?.events ?? 0, pv_clean: e?.pv_clean ?? 0, uv_clean: uv,
-      sales: e?.sales ?? 0, total: e?.total ?? null, currency: e?.currency ?? null, revenue: e?.revenue ?? 0,
+      key, uv, pv, events, pv_clean, uv_clean: uv,
+      sales, total: sales ? total : null, currency: e?.currency ?? edgeA?.currency ?? edgeB?.currency ?? null, revenue,
       denominator, group_denominator: uv,
       visits: v?.visits, bounces: v?.bounces, bounce_sessions: v?.bounce_sessions,
       visit_uv: v?.visit_uv, visit_duration: v?.visit_duration ?? undefined,
