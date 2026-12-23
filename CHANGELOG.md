@@ -39,10 +39,14 @@ breaking changes, always with a D1 migration and upgrade notes in
   country, browser, goals, and the other dashboard breakdowns read hourly
   `dash_*` summary tables instead of scanning raw events. Period UV is
   `COUNT(DISTINCT visitor_id)` over `dash_uv_hour` / `dash_dim_uv`, never a
-  sum of hourly distinct counts. Daily `rollup_*` tables are not used for
-  those cards. Filtered views and missing coverage fall back to the live
-  path. Summaries refresh on the existing hourly cron (`5 * * * *`, at
-  minute 5); today's numbers can lag up to about 65 minutes.
+  sum of hourly distinct counts. Unfiltered reads aggregate in SQL for one
+  dimension at a time (`dash_dim_*` PK is `(site_id, dim, hour_ts, …)`).
+  Daily `rollup_*` tables are not used for those cards. Filtered views and
+  missing coverage fall back to the live path. Summaries refresh on the
+  existing hourly cron (`5 * * * *`, at minute 5) from a single staged event
+  scan, at most 6 local hours per site per run, with 40-day retention.
+  Closed hours stay serveable between `:00` and `:05`; the in-progress hour
+  is optional. Today's numbers can lag up to about 65 minutes.
 - Dashboard loads fetch overview first, then the chart and primary cards,
   then country/browser/goals, then quality and alerts (`insightsReady`
   waits for that third wave, not only for page).

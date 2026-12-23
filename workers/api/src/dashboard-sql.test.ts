@@ -8,7 +8,17 @@ import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { reportBreakdown, reportBuckets, reportInput, reportMetrics } from './plausible-report.ts';
 import { parsePeriod, type Filter, type Period } from './queries.ts';
-import { localHourStart, refreshSiteDashSummary } from './dash-summary.ts';
+import {
+  DASH_DIM_UV_LOOKUP_SQL, localHourStart, metricsFromSummary, refreshSiteDashSummary,
+  summaryCoverageOk,
+} from './dash-summary.ts';
+
+async function refreshUntilCovered(d1: D1Database, now = NOW) {
+  for (let i = 0; i < 20; i++) {
+    const r = await refreshSiteDashSummary(d1, SITE, 'UTC', now);
+    if (!r || !r.more) return;
+  }
+}
 
 const SITE = 'site1';
 const T0 = Date.UTC(2026, 11, 23, 0, 0, 0);
@@ -42,7 +52,21 @@ function sqliteD1(db: DatabaseSync): D1Database {
       return { success: true };
     },
   });
-  return { prepare: (sql: string) => prepare(sql) } as unknown as D1Database;
+  return {
+    prepare: (sql: string) => prepare(sql),
+    async batch(stmts: { run: () => Promise<unknown> }[]) {
+      db.exec('BEGIN');
+      try {
+        const out = [];
+        for (const s of stmts) out.push(await s.run());
+        db.exec('COMMIT');
+        return out;
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    },
+  } as unknown as D1Database;
 }
 
 function seed(): DatabaseSync {
@@ -322,14 +346,28 @@ describe('generated report SQL on node:sqlite', () => {
 
   it('serves unfiltered cards from dash_* after refresh and still matches 4689980', async () => {
     const sqlite = seed();
+    sqlite.exec(`
+      INSERT INTO sessions (
+        session_id, site_id, visitor_id, entry_page, exit_page, pageviews, is_bounce,
+        source, channel, started_at, last_active_at, last_pageview_at, verdict
+      ) VALUES ('s-scroll', '${SITE}', 'v-scroll', '/x', '/x', 1, 0, 'direct', 'direct',
+        ${T0 + 4 * 3600_000}, ${T0 + 4 * 3600_000 + 2000}, ${T0 + 4 * 3600_000}, 'clean');
+      INSERT INTO events_202612 (
+        site_id, visitor_id, session_id, ts, event, path, hostname, duration_ms, scroll_depth, verdict
+      ) VALUES
+        ('${SITE}', 'v-scroll', 's-scroll', ${T0 + 4 * 3600_000}, 'pageview', '/x', 'ex.com', NULL, NULL, 'clean'),
+        ('${SITE}', 'v-scroll', 's-scroll', ${T0 + 4 * 3600_000 + 1000}, 'page_pulse', '/x', 'ex.com', NULL, 80, 'clean');
+    `);
     sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
     const d1 = sqliteD1(sqlite);
     const live = await Promise.all(liveCases(d1).map(async (c) => ({ name: c.name, rows: await c.run(deployed) })));
-    await refreshSiteDashSummary(d1, SITE, 'UTC', NOW);
+    await refreshUntilCovered(d1);
     const current: LegacyReport = { reportMetrics, reportBreakdown };
     for (const c of liveCases(d1)) {
       assertSameReport(`${c.name} after summary vs 4689980`, await c.run(current), live.find((r) => r.name === c.name)!.rows);
     }
+    const total = reportBuckets(dayPeriod, 'total');
+    assert.deepEqual(kpis(await reportMetrics(d1, SITE, dayPeriod, total, [])), kpis(await deployed.reportMetrics(d1, SITE, dayPeriod, total, [])));
     const p24 = parsePeriod('24h', 'UTC', NOW);
     const cases24 = [
       { name: '24h overview', run: (mod: LegacyReport) => mod.reportMetrics(d1, SITE, p24, reportBuckets(p24, 'total'), []) },
@@ -339,6 +377,101 @@ describe('generated report SQL on node:sqlite', () => {
     for (const c of cases24) {
       assertSameReport(`${c.name} after summary vs 4689980`, await c.run(current), await c.run(deployed));
     }
+    assert.deepEqual(
+      kpis(await reportMetrics(d1, SITE, p24, reportBuckets(p24, 'total'), [])),
+      kpis(await deployed.reportMetrics(d1, SITE, p24, reportBuckets(p24, 'total'), [])),
+    );
+    const at1630 = Date.UTC(2026, 11, 23, 16, 30, 0);
+    await refreshUntilCovered(d1, at1630);
+    const p24mid = parsePeriod('24h', 'UTC', at1630);
+    assert.deepEqual(
+      kpis(await reportMetrics(d1, SITE, p24mid, reportBuckets(p24mid, 'total'), [])),
+      kpis(await deployed.reportMetrics(d1, SITE, p24mid, reportBuckets(p24mid, 'total'), [])),
+    );
     assert.equal(localHourStart(dayPeriod.startTs, 'UTC'), dayPeriod.startTs);
   });
+
+  it('looks up one dimension via the dash_dim_uv primary key without sqlite_stat1', async () => {
+    const sqlite = seed();
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    const d1 = sqliteD1(sqlite);
+    await refreshUntilCovered(d1);
+    const plan = await d1.prepare(`EXPLAIN QUERY PLAN ${DASH_DIM_UV_LOOKUP_SQL}`)
+      .bind(SITE, 'page', T0, NOW).all<{ detail: string }>();
+    const details = plan.results.map((r) => r.detail).join('\n');
+    assert.match(details, /site_id=\? AND dim=\? AND hour_ts/);
+    assert.doesNotMatch(details, /site_id=\? AND hour_ts>\? AND hour_ts<\?\)/);
+    const hourPlan = await d1.prepare(`
+      EXPLAIN QUERY PLAN
+      SELECT key, SUM(pageviews) FROM dash_dim_hour
+      WHERE site_id=? AND dim=? AND hour_ts>=? AND hour_ts<? GROUP BY key
+    `).bind(SITE, 'source', T0, NOW).all<{ detail: string }>();
+    const hourDetails = hourPlan.results.map((r) => r.detail).join('\n');
+    assert.match(hourDetails, /site_id=\? AND dim=\? AND hour_ts/);
+  });
+
+  it('keeps serving summaries at :00 before the :05 cron', async () => {
+    const sqlite = seed();
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    const d1 = sqliteD1(sqlite);
+    const at1505 = Date.UTC(2026, 11, 23, 15, 5, 0);
+    await refreshUntilCovered(d1, at1505);
+    const at1600 = Date.UTC(2026, 11, 23, 16, 0, 0);
+    const period: Period = { ...dayPeriod, now: at1600, endTs: T1 };
+    assert.equal(await summaryCoverageOk(d1, SITE, period), true);
+    const summary = await metricsFromSummary(d1, SITE, period, reportBuckets(period, 'total'));
+    assert.ok(summary);
+    assert.equal(summary[0]!.pageviews > 0, true);
+  });
+
+  it('fills at most 6 hours per run and repairs a missed previous hour', async () => {
+    const sqlite = seed();
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    const d1 = sqliteD1(sqlite);
+    const first = await refreshSiteDashSummary(d1, SITE, 'UTC', NOW);
+    assert.ok(first);
+    assert.ok(first.hours.length <= 6);
+    assert.equal(first.more, true);
+    const n = sqlite.prepare('SELECT COUNT(*) AS n FROM dash_site_hour WHERE site_id=?').get(SITE) as { n: number };
+    assert.ok(n.n <= 6);
+  });
+
+  it('rewrites the closed previous hour after a missed :05 cron', async () => {
+    const sqlite = seed();
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    const d1 = sqliteD1(sqlite);
+    const at1405 = Date.UTC(2026, 11, 23, 14, 5, 0);
+    await refreshUntilCovered(d1, at1405);
+    const hour15start = Date.UTC(2026, 11, 23, 15, 0, 0);
+    assert.equal(
+      sqlite.prepare('SELECT 1 AS ok FROM dash_site_hour WHERE site_id=? AND hour_ts=?').get(SITE, hour15start),
+      undefined,
+    );
+    const at1605 = Date.UTC(2026, 11, 23, 16, 5, 0);
+    const repaired = await refreshSiteDashSummary(d1, SITE, 'UTC', at1605);
+    assert.ok(repaired);
+    assert.ok(repaired.hours.includes(hour15start));
+    const hour15 = sqlite.prepare(
+      'SELECT 1 AS ok FROM dash_site_hour WHERE site_id=? AND hour_ts=?',
+    ).get(SITE, hour15start) as { ok: number } | undefined;
+    assert.equal(hour15?.ok, 1);
+  });
 });
+
+function kpis(rows: { visits?: number; visitors?: number; pageviews?: number; events?: number;
+  bounce_rate?: number | null; visit_duration_ms?: number | null; avg_duration_ms?: number | null;
+  views_per_visit?: number | null; time_on_page?: number | null; scroll_depth?: number | null }[]) {
+  const r = rows[0] ?? {};
+  return {
+    visits: r.visits ?? 0,
+    visitors: r.visitors ?? 0,
+    pageviews: r.pageviews ?? 0,
+    events: r.events ?? 0,
+    bounce_rate: r.bounce_rate ?? null,
+    visit_duration_ms: r.visit_duration_ms ?? null,
+    avg_duration_ms: r.avg_duration_ms ?? null,
+    views_per_visit: r.views_per_visit ?? null,
+    time_on_page: r.time_on_page ?? null,
+    scroll_depth: r.scroll_depth ?? null,
+  };
+}

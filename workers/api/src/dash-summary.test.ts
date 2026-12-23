@@ -1,6 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { completeHours, COVER_HOURS, HOUR_MS, localHourStart, partialHours, rebuildRange } from './dash-summary.ts';
+import {
+  completeHours, COVER_HOURS, HOUR_MS, hourBuckets, localHourStart, MAX_HOURS_PER_RUN,
+  partialHours, pickRebuildHours,
+} from './dash-summary.ts';
 import { reportBuckets } from './plausible-report.ts';
 import { parsePeriod } from './queries.ts';
 
@@ -10,7 +13,6 @@ describe('dash-summary hour alignment', () => {
     const period = parsePeriod('today', 'UTC', now);
     const buckets = reportBuckets(period, 'hour');
     for (const b of buckets) {
-      assert.equal(localHourStart(b.start, 'UTC'), localHourStart(b.start, 'UTC'));
       if (b.start === period.startTs) assert.equal(localHourStart(b.start, 'UTC'), b.start);
     }
     assert.equal(buckets[0].start, period.startTs);
@@ -29,12 +31,31 @@ describe('dash-summary hour alignment', () => {
     assert.ok(hours[0]! > period.startTs);
   });
 
-  it('rebuilds last 25 hours on first run, then the previous+current hour', () => {
+  it('chunks a 25h hole to MAX_HOURS_PER_RUN including prev+current', () => {
     const now = Date.UTC(2026, 11, 23, 16, 5, 0);
-    const first = rebuildRange(now, 'UTC', null);
-    assert.equal(first.from, localHourStart(now - COVER_HOURS * HOUR_MS, 'UTC'));
-    const next = rebuildRange(now, 'UTC', { filled_from: first.from, filled_to: localHourStart(now, 'UTC') });
-    assert.equal(next.from, localHourStart(now, 'UTC') - HOUR_MS);
-    assert.equal(next.to, now + 1);
+    const current = localHourStart(now, 'UTC');
+    const prev = current - HOUR_MS;
+    const first = pickRebuildHours(now, 'UTC', new Set());
+    assert.ok(first.length <= MAX_HOURS_PER_RUN);
+    assert.ok(first.includes(current));
+    assert.ok(first.includes(prev));
+    const present = new Set(first);
+    const second = pickRebuildHours(now, 'UTC', present);
+    assert.ok(second.includes(current));
+    assert.ok(second.includes(prev));
+    assert.ok(second.some((h) => !present.has(h)));
+    const filled = new Set(hourBuckets(localHourStart(now - COVER_HOURS * HOUR_MS, 'UTC'), now + 1, 'UTC').map((h) => h.hour_ts));
+    const done = pickRebuildHours(now, 'UTC', filled);
+    assert.deepEqual(done, [prev, current]);
+  });
+
+  it('walks a DST spring-forward without duplicating hour_ts', () => {
+    const start = Date.parse('2026-03-08T06:00:00Z');
+    const end = Date.parse('2026-03-08T08:00:00Z');
+    const hours = hourBuckets(start, end, 'America/New_York');
+    const ids = hours.map((h) => h.hour_ts);
+    assert.equal(ids.length, new Set(ids).size);
+    assert.ok(hours.length >= 1 && hours.length <= 3);
+    for (const h of hours) assert.ok(h.end > h.start);
   });
 });

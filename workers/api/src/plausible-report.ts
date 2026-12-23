@@ -490,7 +490,7 @@ export async function reportBreakdown(
   const includeVisits = isPages || isEntryExit || ['source','channel','referrer','utm_campaign','utm_medium','country','device'].includes(dim);
   if (!filters.length) {
     const summary = await breakdownFromSummary(db, siteId, dim, period, limit);
-    if (summary) return mapBreakdownRows(dim, summary, false);
+    if (summary) return mapBreakdownRows(dim, summary, dim === 'goal');
   }
   const maybeSession = canBreakdownFromSessions(dim, filters);
   const splitTabs = maybeSession && await siteNeedsTabReconstruction(db, siteId);

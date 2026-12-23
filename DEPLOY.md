@@ -198,10 +198,12 @@ Unfiltered dashboard cards read hourly `dash_*` tables from
 `migrations/0024_dash_hour_summaries.sql`. Apply 0024 **before or with** the
 API and cron deploys that read and refresh those tables; this tree does not
 apply it to production for you. If 0024 is missing, the API falls back to
-live event scans. The first cron run after 0024 backfills about 25 local
-hours (so `period=24h` is covered); later runs rewrite the previous and
-current hour only. Numbers can lag until the next `:05` cron (up to ~65
-minutes). Do not enable D1 paid add-ons for this.
+live event scans. After 0024, each hourly cron restages at most 6 local hours
+per site (previous + current, then newest gaps) from one event-range scan, so
+the first ~25h backfill takes several hourly runs rather than one huge pass.
+Closed hours remain readable between `:00` and `:05`. Rows older than 40 days
+are deleted. Numbers can lag until the next `:05` cron (up to ~65 minutes).
+Do not enable D1 paid add-ons for this.
 
 ### D1 read replication (dashboard reads)
 

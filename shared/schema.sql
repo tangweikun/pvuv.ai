@@ -258,24 +258,21 @@ CREATE TABLE ai_reports (
 );
 
 -- Hourly dashboard summaries (migration 0024). Unfiltered dashboard cards
--- read these instead of scanning raw events. hour_ts is the UTC ms of the
--- local hour start (same alignment as reportBuckets). Period UV is
--- COUNT(DISTINCT visitor_id), never a sum of hourly distinct counts.
+-- read these instead of scanning raw events. dash_dim_* PK starts with
+-- (site_id, dim, hour_ts) so one-dimension lookups do not scan other dims.
 CREATE TABLE dash_site_hour (
   site_id TEXT NOT NULL, hour_ts INTEGER NOT NULL,
   pageviews INTEGER NOT NULL DEFAULT 0, events INTEGER NOT NULL DEFAULT 0,
-  conversions INTEGER NOT NULL DEFAULT 0, revenue_usd REAL DEFAULT 0,
+  conversions INTEGER NOT NULL DEFAULT 0, revenue_usd REAL,
+  revenue_events INTEGER NOT NULL DEFAULT 0,
   clean INTEGER NOT NULL DEFAULT 0, suspect INTEGER NOT NULL DEFAULT 0,
   bot INTEGER NOT NULL DEFAULT 0, crawler INTEGER NOT NULL DEFAULT 0,
-  dwell_ms INTEGER NOT NULL DEFAULT 0, dwell_sessions INTEGER NOT NULL DEFAULT 0,
-  scroll_sum INTEGER NOT NULL DEFAULT 0, scroll_n INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER, PRIMARY KEY (site_id, hour_ts)
 );
 CREATE TABLE dash_uv_hour (
   site_id TEXT NOT NULL, hour_ts INTEGER NOT NULL, visitor_id TEXT NOT NULL,
   PRIMARY KEY (site_id, hour_ts, visitor_id)
 );
-CREATE INDEX idx_dash_uv_hour_vid ON dash_uv_hour(site_id, visitor_id, hour_ts);
 CREATE TABLE dash_visit (
   site_id TEXT NOT NULL, session_id TEXT NOT NULL, visit_no INTEGER NOT NULL DEFAULT 0,
   first INTEGER NOT NULL, last INTEGER NOT NULL, pv INTEGER NOT NULL DEFAULT 0,
@@ -287,22 +284,27 @@ CREATE TABLE dash_visit (
 CREATE INDEX idx_dash_visit_span ON dash_visit(site_id, last, first);
 CREATE INDEX idx_dash_visit_metric ON dash_visit(site_id, metric_start);
 CREATE TABLE dash_dim_hour (
-  site_id TEXT NOT NULL, hour_ts INTEGER NOT NULL, dim TEXT NOT NULL, key TEXT NOT NULL,
+  site_id TEXT NOT NULL, dim TEXT NOT NULL, hour_ts INTEGER NOT NULL, key TEXT NOT NULL,
   pageviews INTEGER NOT NULL DEFAULT 0, events INTEGER NOT NULL DEFAULT 0,
-  conversions INTEGER NOT NULL DEFAULT 0, revenue REAL DEFAULT 0, revenue_usd REAL DEFAULT 0,
+  conversions INTEGER NOT NULL DEFAULT 0, revenue REAL, revenue_usd REAL,
   currency TEXT, sales INTEGER NOT NULL DEFAULT 0, pv_clean INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (site_id, hour_ts, dim, key)
+  PRIMARY KEY (site_id, dim, hour_ts, key)
 );
 CREATE TABLE dash_dim_uv (
-  site_id TEXT NOT NULL, hour_ts INTEGER NOT NULL, dim TEXT NOT NULL, key TEXT NOT NULL,
-  visitor_id TEXT NOT NULL, PRIMARY KEY (site_id, hour_ts, dim, key, visitor_id)
+  site_id TEXT NOT NULL, dim TEXT NOT NULL, hour_ts INTEGER NOT NULL, key TEXT NOT NULL,
+  visitor_id TEXT NOT NULL, PRIMARY KEY (site_id, dim, hour_ts, key, visitor_id)
 );
-CREATE INDEX idx_dash_dim_uv_lookup ON dash_dim_uv(site_id, dim, hour_ts, key);
 CREATE TABLE dash_engage_hour (
   site_id TEXT NOT NULL, hour_ts INTEGER NOT NULL, session_id TEXT NOT NULL,
-  dwell_ms INTEGER NOT NULL DEFAULT 0, scroll_max INTEGER,
-  PRIMARY KEY (site_id, hour_ts, session_id)
+  path TEXT NOT NULL DEFAULT '', dwell_ms INTEGER, scroll_max INTEGER,
+  PRIMARY KEY (site_id, hour_ts, session_id, path)
 );
-CREATE TABLE dash_summary_meta (
-  site_id TEXT PRIMARY KEY, filled_from INTEGER NOT NULL, filled_to INTEGER NOT NULL, updated_at INTEGER
+CREATE TABLE dash_stage_event (
+  site_id TEXT NOT NULL, hour_ts INTEGER NOT NULL, id INTEGER, visitor_id TEXT, session_id TEXT,
+  ts INTEGER NOT NULL, event TEXT NOT NULL, path TEXT, verdict TEXT,
+  duration_ms INTEGER, scroll_depth INTEGER, browser TEXT, os TEXT, region TEXT, city TEXT,
+  utm_source TEXT, utm_term TEXT, utm_content TEXT, ft_source TEXT, ft_medium TEXT, ft_campaign TEXT,
+  revenue_usd REAL, revenue REAL, currency TEXT,
+  source TEXT, country TEXT, device_type TEXT, channel TEXT, campaign TEXT, medium TEXT, referrer TEXT
 );
+CREATE INDEX idx_dash_stage_site_hour ON dash_stage_event(site_id, hour_ts);
