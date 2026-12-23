@@ -218,8 +218,10 @@ all-verdict `visitors_all`, `sessions_all`, `single_page_all`, and
 per-source counts from `sessions.started_at`, including bots. Today
 alerts/quality stay on dash_* at `00:00`–`00:04` only if yesterday's last
 hour exists; uncovered yesterday/7d/30d and custom ranges older than
-retention fall back to live/hybrid, not zeros. Yesterday/7d/30d cubes stay
-readable across midnight from the previous window until rebuilt. Dashboard
+retention fall back to live/hybrid, not zeros. Yesterday at `00:00`–`00:04` reuses the today cube. 7d/30d use
+`7d+`/`30d+` cubes prebuilt in the last local hour (`23:05` UTC) for the
+next calendar window; a previous-day 7d/30d cube is not served. 24h
+alerts wait until yesterday+today summary hours are complete. Dashboard
 alert reads do not scan `sessions` or per-visitor UV grains. 7d/30d
 quality no longer scans raw pageviews once those hours exist. 24h cubes
 remain readable between `:00` and `:05`. Do not enable D1 paid add-ons for

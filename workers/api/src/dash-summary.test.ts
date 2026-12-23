@@ -2,8 +2,8 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   bucketLeadingPartials, chunkRefreshRanges, completeHours, HISTORY_HOURS, HOUR_MS,
-  historyFromTs, hourBuckets, localHourStart, MAX_HOURS_PER_RUN, MAX_HOURS_PER_WINDOW,
-  partialHours, pickRebuildHours,
+  historyFromTs, hourBuckets, isLastLocalHour, localHourStart, MAX_HOURS_PER_RUN, MAX_HOURS_PER_WINDOW,
+  nextPresetRange, partialHours, pickRebuildHours,
 } from './dash-summary.ts';
 import { reportBuckets } from './plausible-report.ts';
 import { parsePeriod } from './queries.ts';
@@ -53,6 +53,21 @@ describe('dash-summary hour alignment', () => {
     assert.ok(second.length <= MAX_HOURS_PER_RUN);
     assert.equal(MAX_HOURS_PER_WINDOW, 1);
     assert.equal(bucketLeadingPartials(Date.UTC(2026, 11, 23, 0, 0, 0), now, 'UTC').length, 0);
+  });
+
+  it('next 7d/30d windows match the following midnight parsePeriod', () => {
+    const now = Date.UTC(2026, 11, 23, 23, 5, 0);
+    const next7 = nextPresetRange('7d', now, 'UTC');
+    const next30 = nextPresetRange('30d', now, 'UTC');
+    assert.equal(isLastLocalHour(now, 'UTC'), true);
+    assert.equal(isLastLocalHour(Date.UTC(2026, 11, 23, 22, 5, 0), 'UTC'), false);
+    const midnight = Date.UTC(2026, 11, 24, 0, 3, 0);
+    const p7 = parsePeriod('7d', 'UTC', midnight);
+    const p30 = parsePeriod('30d', 'UTC', midnight);
+    assert.equal(next7.startTs, p7.startTs);
+    assert.equal(next7.endTs, p7.endTs);
+    assert.equal(next30.startTs, p30.startTs);
+    assert.equal(next30.endTs, p30.endTs);
   });
 
   it('history window includes the 30d cube start late in the day', () => {

@@ -15,7 +15,7 @@ import {
   bucketIsSingleHour, bucketLeadingPartials, CUBE_STAGING, CUBE_VISIT_DIMS, cubeVisitJoinSql,
   DASH_DIM_HOUR_DELETE_SQL, DASH_DIM_UV_DELETE_SQL,
   DASH_DIM_UV_LOOKUP_SQL, DASH_SESS_MIN_SQL, DASH_SITE_HOUR_RANGE_SQL, DASH_UV_DAY_FROM_HOUR_SQL,
-  DASH_VISIT_SPAN_SQL, HOUR_MS, localHourStart, metricsFromSummary, pickRebuildHours,
+  DASH_VISIT_SPAN_SQL, HOUR_MS, localHourStart, metricsFromSummary, nextCubeKind, pickRebuildHours,
   qualityFromSummary, refreshSiteDashSummary, summaryCoverageOk, visitKeyExpr,
 } from './dash-summary.ts';
 
@@ -593,7 +593,7 @@ describe('generated report SQL on node:sqlite', () => {
     assert.doesNotMatch(src, /json_each\(\?\)[^\n]*unpivot/);
     assert.match(src, /WITH vis AS MATERIALIZED/);
     assert.match(src, /LEFT JOIN vis USING\(key\) LEFT JOIN bnc USING\(key\)/);
-    assert.match(src, /kind === '30d' && gapsInWindow.length > 4/);
+    assert.match(src, /\(kind === '30d' \|\| kind === '30d\+'\) && gapsInWindow.length > 4/);
     assert.doesNotMatch(src, /\(kind === '7d' \|\| kind === '30d' \|\| kind === '24h'\) && rebuiltHours.length > 4/);
     assert.doesNotMatch(src, /kind LIKE '%\*'/);
     assert.match(src, /CUBE_STAGING\(kind\)/);
@@ -659,6 +659,8 @@ describe('generated report SQL on node:sqlite', () => {
     assert.doesNotMatch(alertFn, /dash_uv_all_/);
     assert.match(src, /SUM\(visitors_all\) FROM dash_site_day/);
     assert.match(src, /alertHybridDayRange/);
+    assert.match(src, /nextCubeKind/);
+    assert.doesNotMatch(src, /if \(cube && \(kind === 'yesterday' \|\| kind === '7d' \|\| kind === '30d'\)\)/);
   });
 
   it('stores today on dash_period so unfiltered totals do not scan visitor-hour rows', async () => {
@@ -951,28 +953,139 @@ describe('generated report SQL on node:sqlite', () => {
     const rows = await reportMetrics(d1, SITE, y, reportBuckets(y, 'total'), []);
     assert.equal(rows[0]?.pageviews, todayCube.pageviews);
     if (yestCube) assert.notEqual(rows[0]?.pageviews, yestCube.pageviews);
+  });
+
+  it('serves midnight 7d/30d from prebuilt next cubes, not the previous calendar window', async () => {
+    const sqlite = seed();
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    const midnight = Date.UTC(2026, 11, 24, 0, 3, 0);
     const p7 = parsePeriod('7d', 'UTC', midnight);
-    sqlite.exec(`
-      INSERT OR REPLACE INTO dash_period (site_id, kind, start_ts, end_ts, pageviews, events, conversions,
-        revenue_events, clean, suspect, bot, crawler, visits, single_page, bounce_n, bounce_sum,
-        duration_n, visitors, converted_visitors, engage_n, updated_at)
-      VALUES ('${SITE}', '7d', ${Date.UTC(2026, 11, 16)}, ${T0}, ${todayCube.pageviews}, 1, 0,
-        0, 1, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 0, ${NOW});
-    `);
-    assert.equal(await summaryCoverageOk(d1, SITE, p7), true);
-    const seven = await metricsFromSummary(d1, SITE, p7, reportBuckets(p7, 'total'));
-    assert.equal(seven?.[0]?.pageviews, todayCube.pageviews);
     const p30 = parsePeriod('30d', 'UTC', midnight);
     sqlite.exec(`
       INSERT OR REPLACE INTO dash_period (site_id, kind, start_ts, end_ts, pageviews, events, conversions,
         revenue_events, clean, suspect, bot, crawler, visits, single_page, bounce_n, bounce_sum,
         duration_n, visitors, converted_visitors, engage_n, updated_at)
-      VALUES ('${SITE}', '30d', ${Date.UTC(2026, 10, 23)}, ${T0}, ${todayCube.pageviews}, 1, 0,
-        0, 1, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 0, ${NOW});
+      VALUES
+        ('${SITE}', '7d', ${Date.UTC(2026, 11, 16)}, ${T0}, 600, 600, 0, 0, 600, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 0, ${NOW}),
+        ('${SITE}', '7d+', ${p7.startTs}, ${p7.endTs}, 1100, 1100, 0, 0, 1100, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 0, ${NOW}),
+        ('${SITE}', '30d', ${Date.UTC(2026, 10, 23)}, ${T0}, 600, 600, 0, 0, 600, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 0, ${NOW}),
+        ('${SITE}', '30d+', ${p30.startTs}, ${p30.endTs}, 1100, 1100, 0, 0, 1100, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 0, ${NOW});
+      INSERT OR REPLACE INTO dash_period_dim (site_id, kind, dim, key, uv, pageviews, events, pv_clean, sales)
+      VALUES
+        ('${SITE}', '7d', 'page', '/old', 1, 500, 500, 500, 0),
+        ('${SITE}', '7d+', 'page', '/new', 1, 1000, 1000, 1000, 0),
+        ('${SITE}', '30d', 'page', '/old', 1, 500, 500, 500, 0),
+        ('${SITE}', '30d+', 'page', '/new', 1, 1000, 1000, 1000, 0);
     `);
-    assert.equal(await summaryCoverageOk(d1, SITE, p30), true);
+    const d1 = sqliteD1(sqlite);
+    assert.equal(nextCubeKind('7d'), '7d+');
+    assert.equal(await summaryCoverageOk(d1, SITE, p7), true);
+    const seven = await metricsFromSummary(d1, SITE, p7, reportBuckets(p7, 'total'));
+    assert.equal(seven?.[0]?.pageviews, 1100);
+    const pages = await reportBreakdown(d1, SITE, 'page', p7, 10, []);
+    assert.equal(pages[0]?.key, '/new');
+    assert.equal(pages.some((r) => r.key === '/old'), false);
+    const a7 = await alertStatsFromSummary(d1, SITE, p7);
+    assert.equal(a7?.pv, 1100);
     const thirty = await metricsFromSummary(d1, SITE, p30, reportBuckets(p30, 'total'));
-    assert.equal(thirty?.[0]?.pageviews, todayCube.pageviews);
+    assert.equal(thirty?.[0]?.pageviews, 1100);
+  });
+
+  it('does not serve a stale 7d/yesterday cube after cron has been stopped', async () => {
+    const sqlite = seed();
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    sqlite.exec(`
+      INSERT OR REPLACE INTO dash_period (site_id, kind, start_ts, end_ts, pageviews, events, conversions,
+        revenue_events, clean, suspect, bot, crawler, visits, single_page, bounce_n, bounce_sum,
+        duration_n, visitors, converted_visitors, engage_n, updated_at)
+      VALUES
+        ('${SITE}', '7d', ${Date.UTC(2026, 11, 16)}, ${T0}, 600, 600, 0, 0, 600, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 0, ${NOW}),
+        ('${SITE}', 'yesterday', ${Date.UTC(2026, 11, 22)}, ${T0}, 99, 99, 0, 0, 99, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 0, ${NOW});
+    `);
+    const d1 = sqliteD1(sqlite);
+    const later = Date.UTC(2026, 11, 29, 12, 0, 0);
+    const p7 = parsePeriod('7d', 'UTC', later);
+    const y = parsePeriod('yesterday', 'UTC', later);
+    assert.equal(await summaryCoverageOk(d1, SITE, p7), false);
+    assert.equal(await metricsFromSummary(d1, SITE, p7, reportBuckets(p7, 'total')), null);
+    assert.equal(await alertStatsFromSummary(d1, SITE, p7), null);
+    assert.equal(await summaryCoverageOk(d1, SITE, y), false);
+    assert.equal(await metricsFromSummary(d1, SITE, y, reportBuckets(y, 'total')), null);
+  });
+
+  it('does not treat yesterday as covered at midnight without the today cube', async () => {
+    const sqlite = seed();
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    sqlite.exec(`
+      INSERT OR REPLACE INTO dash_period (site_id, kind, start_ts, end_ts, pageviews, events, conversions,
+        revenue_events, clean, suspect, bot, crawler, visits, single_page, bounce_n, bounce_sum,
+        duration_n, visitors, converted_visitors, engage_n, updated_at)
+      VALUES ('${SITE}', 'yesterday', ${Date.UTC(2026, 11, 22)}, ${T0}, 99, 99, 0, 0, 99, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 0, ${NOW});
+    `);
+    const d1 = sqliteD1(sqlite);
+    const midnight = Date.UTC(2026, 11, 24, 0, 3, 0);
+    const y = parsePeriod('yesterday', 'UTC', midnight);
+    assert.equal(y.startTs, Date.UTC(2026, 11, 23));
+    assert.equal(await summaryCoverageOk(d1, SITE, y), false);
+    assert.equal(await metricsFromSummary(d1, SITE, y, reportBuckets(y, 'total')), null);
+  });
+
+  it('does not cover 24h alerts until hybrid yesterday+today hours are complete', async () => {
+    const sqlite = seed();
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    const hourIns = sqlite.prepare(`
+      INSERT INTO dash_site_hour (site_id, hour_ts, pageviews, events, conversions, revenue_events,
+        clean, suspect, bot, crawler, visits, single_page, bounce_n, bounce_sum, duration_n, visitors,
+        converted_visitors, engage_n, updated_at)
+      VALUES (?, ?, ?, 0, 0, 0, ?, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 0, ?)
+    `);
+    // Rolling 25h from 15:00 yesterday is filled; yesterday 00:00-12:00 is not.
+    for (let h = Date.UTC(2026, 11, 22, 15, 0, 0); h <= NOW; h += HOUR_MS) {
+      hourIns.run(SITE, h, 20, 20, h + HOUR_MS);
+    }
+    sqlite.exec(`
+      INSERT INTO dash_site_day (site_id, day_ts, pageviews, events, conversions, revenue_events,
+        clean, suspect, bot, crawler, visits, single_page, bounce_n, bounce_sum, duration_n, visitors,
+        converted_visitors, engage_n, visitors_all, sessions_all, single_page_all, updated_at)
+      VALUES ('${SITE}', ${Date.UTC(2026, 11, 22)}, 300, 300, 0, 0, 300, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, ${NOW});
+    `);
+    const d1 = sqliteD1(sqlite);
+    const p24 = parsePeriod('24h', 'UTC', NOW);
+    assert.equal(await summaryCoverageOk(d1, SITE, p24), true);
+    assert.equal(await alertStatsFromSummary(d1, SITE, p24), null);
+    const want = await deployedQueries.alerts(d1, SITE, p24);
+    const got = await alerts(d1, SITE, p24);
+    assert.equal(got.pv, want.pv);
+  });
+
+  it('prebuilds 7d+ during the last local hour for the next midnight window', async () => {
+    const sqlite = seed();
+    sqlite.exec(readFileSync('/workspace/migrations/0024_dash_hour_summaries.sql', 'utf8'));
+    const hourIns = sqlite.prepare(`
+      INSERT OR IGNORE INTO dash_site_hour (site_id, hour_ts, pageviews, events, conversions, revenue_events,
+        clean, suspect, bot, crawler, visits, single_page, bounce_n, bounce_sum, duration_n, visitors,
+        converted_visitors, engage_n, updated_at)
+      VALUES (?, ?, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, ?)
+    `);
+    const from = Date.UTC(2026, 11, 16, 0, 0, 0);
+    const at2305 = Date.UTC(2026, 11, 23, 23, 5, 0);
+    for (let h = from; h < at2305; h += HOUR_MS) hourIns.run(SITE, h, h + HOUR_MS);
+    const d1 = sqliteD1(sqlite);
+    await refreshSiteDashSummary(d1, SITE, 'UTC', at2305);
+    const next7 = sqlite.prepare(
+      'SELECT start_ts, end_ts FROM dash_period WHERE site_id=? AND kind=?',
+    ).get(SITE, '7d+') as { start_ts: number; end_ts: number } | undefined;
+    const cur7 = sqlite.prepare(
+      'SELECT start_ts FROM dash_period WHERE site_id=? AND kind=?',
+    ).get(SITE, '7d') as { start_ts: number } | undefined;
+    assert.ok(next7);
+    assert.equal(next7.start_ts, Date.UTC(2026, 11, 17));
+    assert.equal(next7.end_ts, Date.UTC(2026, 11, 24));
+    if (cur7) assert.equal(cur7.start_ts, Date.UTC(2026, 11, 16));
+    const midnight = Date.UTC(2026, 11, 24, 0, 3, 0);
+    const p7 = parsePeriod('7d', 'UTC', midnight);
+    assert.equal(await summaryCoverageOk(d1, SITE, p7), true);
+    assert.ok(await metricsFromSummary(d1, SITE, p7, reportBuckets(p7, 'total')));
   });
 });
 

@@ -195,7 +195,9 @@ quality 是滚动 `[startTs, endTs)`；bounce 与 top source 仍用滚动 24 小
 `sessions_all`、`single_page_all` 和来源计数（含 bot）。仅当昨天最后一小时
 存在时，today 的 alerts/quality 在 `00:00`–`00:04` 仍读 dash_*；未覆盖的
 yesterday/7d/30d 以及超过保留期的自定义范围回退到 4689980 路径，不返回 0。
-yesterday/7d/30d cube 在午夜仍用上一窗口直到重建。7d/30d quality
+yesterday 在 `00:00`–`00:04` 复用刚结束那天的 today cube。7d/30d 用最后一个
+本地小时（UTC 的 `23:05`）预写的 `7d+`/`30d+`（下一日历窗口），不使用错一天
+的旧 cube。24h alerts 要等昨天+今天的 hour 补齐才走 dash_*。7d/30d quality
 在对应小时补齐后不再扫原始 pageview。24h cube 在 `:00`–`:05` 仍可读。
 不要为此打开 D1 付费附加功能。
 

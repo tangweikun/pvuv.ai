@@ -68,8 +68,7 @@ breaking changes, always with a D1 migration and upgrade notes in
   `json_each` over stored history). Session lookback has `last_active_at<?`.
   Cubes stage into `kind*` and swap in one transaction so breakdowns are
   never half-built. Today cubes still require `start_ts` to match (no
-  yesterday cards on the new UTC day); yesterday/7d/30d keep the previous
-  cube until rebuilt. 7d/30d totals count overlapping
+  yesterday cards on the new UTC day). 7d/30d totals count overlapping
   `dash_visit` rows and session engagement once, not a sum of daily visits
   or `engage_n`. Bounce/duration use `metric_start` in the period.
   `time_on_page` is `COUNT(dwell)` (scroll-only sessions are excluded).
@@ -83,10 +82,16 @@ breaking changes, always with a D1 migration and upgrade notes in
   `dash_uv_day` is `INSERT OR IGNORE` from rewritten hours plus a
   stale-visitor delete, not a full-day rewrite. 24h/7d cubes rebuild once
   their hours are covered (only 30d skips while many history gaps remain).
-  24h cubes stay readable at `:00`–`:05` via the previous hour. Yesterday /
-  7d / 30d cubes stay readable at `00:00`–`00:04` from the previous window
-  (yesterday uses the `today` cube for the day that just ended) so those
-  cards do not scan `dash_visit` / `dash_uv_day`. Unfiltered quality reads
+  24h cubes stay readable at `:00`–`:05` via the previous hour. Yesterday
+  at `00:00`–`00:04` reuses the `today` cube for the day that just ended.
+  7d/30d do not reuse a previous-calendar cube (that window is shifted by
+  one day). The last local-hour cron writes `7d+`/`30d+` for
+  `[today-6d, today+1d)` / `[today-29d, today+1d)` and midnight reads them
+  only when `start_ts` matches, so overview/alerts stay on the right days
+  without scanning `dash_visit` / `dash_uv_day`. A cube whose `start_ts`
+  does not match is never served. 24h alerts require the hybrid
+  yesterday+today hour range to be complete, not only the rolling 25h
+  window. Unfiltered quality reads
   `dash_site_*` / `dash_flag_hour`; 24h quality is the rolling 24h hour
   window, not yesterday+today. Unfiltered alerts read `dash_period` (or a
   SUM of at most 30 `dash_site_day` rows plus `dash_alert_source_*`): cron

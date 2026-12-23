@@ -14,6 +14,8 @@
  * 7d/30d alert UV is SUM of daily visitors_all (4689980 hybrid). 24h alert
  * PV/UV is yesterday's local day plus today; 24h quality is the rolling
  * [startTs, endTs) hour window. Bounce / top source stay on rolling 24h.
+ * Last local hour (:05) prebuilds 7d+/30d+ for the next calendar windows so
+ * midnight 7d/30d stay on the right days without scanning dash_visit.
  */
 
 import { monthSuffix, eventsTableName, RESERVED_EVENTS_SQL } from '../../../shared/events';
@@ -830,6 +832,8 @@ async function pruneDash(db: D1Database, siteId: string, now: number): Promise<v
     db.prepare('DELETE FROM dash_site_day WHERE site_id=? AND day_ts<?').bind(siteId, cutoff),
     ...CUBE_KINDS.map((kind) =>
       db.prepare('DELETE FROM dash_period_dim WHERE site_id=? AND kind=?').bind(siteId, CUBE_STAGING(kind))),
+    ...(['7d+', '30d+'] as const).map((kind) =>
+      db.prepare('DELETE FROM dash_period_dim WHERE site_id=? AND kind=?').bind(siteId, CUBE_STAGING(kind))),
   ]);
 }
 
@@ -869,20 +873,36 @@ export function cubeWindowMatches(kind: string, cubeStart: number, period: Perio
   return cubeStart === period.startTs;
 }
 
-function previousCalendarStartTs(period: Period): number {
-  const y = localYMD(period.startTs, period.tz);
-  const prev = addDays(y.y, y.m0, y.d, -1);
-  return localDaySpan(period.tz, prev.y, prev.m0, prev.d).startTs;
+/** Upcoming 7d/30d cube kind written in the last local hour for the next day. */
+export function nextCubeKind(kind: string): '7d+' | '30d+' | null {
+  if (kind === '7d') return '7d+';
+  if (kind === '30d') return '30d+';
+  return null;
 }
 
-function cubeIsPreviousCalendar(kind: string, cubeStart: number, period: Period): boolean {
-  if (kind !== 'yesterday' && kind !== '7d' && kind !== '30d') return false;
-  return cubeStart === previousCalendarStartTs(period);
+/** Next 7d is [today-6d, today+1d); next 30d is [today-29d, today+1d). */
+export function nextPresetRange(kind: '7d' | '30d', now: number, tz: string): {
+  startTs: number; endTs: number; stop: number; calendar: boolean;
+} {
+  const today = localYMD(now, tz);
+  const n = kind === '7d' ? 6 : 29;
+  const start = addDays(today.y, today.m0, today.d, -n);
+  const tomorrow = addDays(today.y, today.m0, today.d, 1);
+  const s = localDaySpan(tz, start.y, start.m0, start.d);
+  const end = localDaySpan(tz, tomorrow.y, tomorrow.m0, tomorrow.d);
+  return { startTs: s.startTs, endTs: end.startTs, stop: Math.min(end.startTs, now + 1), calendar: true };
 }
 
-/** Prefer an exact cube, then (yesterday only) today's cube when it still holds
- *  the day that just ended, then the previous calendar window, then any cube
- *  of that kind so midnight never grain-scans dash_visit / dash_uv_day. */
+export function isLastLocalHour(now: number, tz: string): boolean {
+  const current = localHourStart(now, tz);
+  const today = localYMD(now, tz);
+  const tomorrow = addDays(today.y, today.m0, today.d, 1);
+  return localHourEnd(current, tz) === localDaySpan(tz, tomorrow.y, tomorrow.m0, tomorrow.d).startTs;
+}
+
+/** Exact window only. Yesterday may reuse today's cube when that cube still
+ *  holds the day that just ended. 7d/30d may reuse 7d+/30d+ when start_ts
+ *  matches. Never a previous-calendar or unbounded stale cube. */
 async function lookupPeriodCube<T extends { start_ts?: number }>(
   db: D1Database, siteId: string, kind: string, period: Period, sql: string,
 ): Promise<{ row: T; kind: string } | null> {
@@ -892,9 +912,10 @@ async function lookupPeriodCube<T extends { start_ts?: number }>(
     const today = await db.prepare(sql).bind(siteId, 'today').first<T>();
     if (today && today.start_ts === period.startTs) return { row: today, kind: 'today' };
   }
-  if (cube && cubeIsPreviousCalendar(kind, cube.start_ts ?? 0, period)) return { row: cube, kind };
-  if (cube && (kind === 'yesterday' || kind === '7d' || kind === '30d')) {
-    return { row: cube, kind };
+  const upcoming = nextCubeKind(kind);
+  if (upcoming) {
+    const next = await db.prepare(sql).bind(siteId, upcoming).first<T>();
+    if (next && next.start_ts === period.startTs) return { row: next, kind: upcoming };
   }
   return null;
 }
@@ -965,22 +986,21 @@ async function cubeNeedsRebuild(
   return gaps.some((h) => h >= startTs && h < endTs);
 }
 
-async function rebuildCubes(
-  db: D1Database, siteId: string, tz: string, now: number, rebuiltHours: number[],
+async function maybeRebuildCube(
+  db: D1Database, siteId: string, tz: string, now: number, kind: string,
+  range: { startTs: number; endTs: number; stop: number; calendar: boolean },
+  rebuiltHours: number[],
 ): Promise<void> {
-  for (const kind of CUBE_KINDS) {
-    const range = presetRange(kind, now, tz);
-    if (!range) continue;
     const period: Period = {
       start: '', end: '', startTs: range.startTs, endTs: range.endTs, tz, now,
       subDay: kind === '24h', preset: kind,
     };
     const gapsInWindow = cubeGapHours(rebuiltHours, now, tz)
       .filter((h) => h >= range.startTs && h < range.endTs);
-    if (kind === '30d' && gapsInWindow.length > 4) continue;
-    if (!await summaryCoverageOk(db, siteId, period, true)) continue;
+    if ((kind === '30d' || kind === '30d+') && gapsInWindow.length > 4) return;
+    if (!await summaryCoverageOk(db, siteId, period, true)) return;
     if (!await cubeNeedsRebuild(db, siteId, kind, range.startTs, range.endTs, rebuiltHours, now, tz)) {
-      continue;
+      return;
     }
     const { startTs, stop } = range;
     const visHi = visitLastHi(stop);
@@ -1055,7 +1075,7 @@ async function rebuildCubes(
         ...(pageEng ? [siteId, startTs, stop] : []),
       );
     });
-    if (kind === '7d' || kind === '30d') {
+    if (kind === '7d' || kind === '30d' || kind === '7d+' || kind === '30d+') {
       for (const stmt of dimStmts) await runBatch(db, [stmt]);
     } else {
       await runBatch(db, dimStmts);
@@ -1138,6 +1158,20 @@ async function rebuildCubes(
       db.prepare('DELETE FROM dash_period_dim WHERE site_id=? AND kind=?').bind(siteId, kind),
       db.prepare('UPDATE dash_period_dim SET kind=? WHERE site_id=? AND kind=?').bind(kind, siteId, staging),
     ]);
+}
+
+async function rebuildCubes(
+  db: D1Database, siteId: string, tz: string, now: number, rebuiltHours: number[],
+): Promise<void> {
+  for (const kind of CUBE_KINDS) {
+    const range = presetRange(kind, now, tz);
+    if (!range) continue;
+    await maybeRebuildCube(db, siteId, tz, now, kind, range, rebuiltHours);
+  }
+  if (!isLastLocalHour(now, tz)) return;
+  for (const base of ['7d', '30d'] as const) {
+    const kind = nextCubeKind(base)!;
+    await maybeRebuildCube(db, siteId, tz, now, kind, nextPresetRange(base, now, tz), rebuiltHours);
   }
 }
 
@@ -1923,7 +1957,15 @@ export async function alertStatsFromSummary(
   // 24h: 4689980 siteAggHybrid sums yesterday's full local day + today for
   // PV/UV/flags, and sessionAgg uses the rolling 24h for bounce / top source.
   // Do not use the hour-aligned 24h cube for those alert fields.
-  if (period.subDay) return alertStats24h(db, siteId, period);
+  if (period.subDay) {
+    const days = alertHybridDayRange(period);
+    const hybrid: Period = {
+      start: period.start, end: period.end,
+      startTs: days.lo, endTs: days.hi, tz: period.tz, now: period.now,
+    };
+    if (!await summaryCoverageOk(db, siteId, hybrid, true)) return null;
+    return alertStats24h(db, siteId, period);
+  }
   if (kind) {
     const found = await lookupPeriodCube<AlertAggRow>(db, siteId, kind, period, ALERT_PERIOD_SQL);
     if (found) return toAlertStats(found.row);
