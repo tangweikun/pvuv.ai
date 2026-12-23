@@ -1665,17 +1665,35 @@ export async function alertStatsFromSummary(
     pv: number; uv: number; sessions: number; suspect_count: number; bot_count: number;
     dc: number; zero: number; fake: number; search_ref: number; single_page: number; visits: number;
   }>();
-  const visits = await db.prepare(`
-    SELECT COUNT(*) AS n, SUM(pv<=1) AS single_page
-    FROM dash_visit WHERE site_id=? AND last>=? AND last<? AND first<?
-  `).bind(siteId, period.startTs, visHi, stop).first<{ n: number; single_page: number | null }>();
-  const top = await db.prepare(`
-    SELECT COALESCE(source,'(direct)') AS key, COUNT(*) AS n
-    FROM dash_visit WHERE site_id=? AND last>=? AND last<? AND first<? AND source IS NOT NULL
-    GROUP BY COALESCE(source,'(direct)') ORDER BY n DESC LIMIT 1
-  `).bind(siteId, period.startTs, visHi, stop).first<{ key: string; n: number }>();
-  const n = visits?.n ?? agg?.visits ?? 0;
-  const single = visits?.single_page ?? agg?.single_page ?? 0;
+  const kind = period.preset && (CUBE_KINDS as readonly string[]).includes(period.preset)
+    ? period.preset : null;
+  const cube = kind
+    ? await db.prepare(
+      'SELECT visits, single_page, start_ts FROM dash_period WHERE site_id=? AND kind=?',
+    ).bind(siteId, kind).first<{ visits: number; single_page: number; start_ts: number }>()
+    : null;
+  const cubeOk = !!(cube && cubeWindowMatches(kind!, cube.start_ts, period));
+  let n = cubeOk ? cube!.visits : 0;
+  let single = cubeOk ? cube!.single_page : 0;
+  if (!cubeOk) {
+    const visits = await db.prepare(`
+      SELECT COUNT(*) AS n, SUM(pv<=1) AS single_page
+      FROM dash_visit WHERE site_id=? AND last>=? AND last<? AND first<?
+    `).bind(siteId, period.startTs, visHi, stop).first<{ n: number; single_page: number | null }>();
+    n = visits?.n ?? agg?.visits ?? 0;
+    single = visits?.single_page ?? agg?.single_page ?? 0;
+  }
+  const top = cubeOk
+    ? await db.prepare(`
+        SELECT key, visits AS n FROM dash_period_dim
+        WHERE site_id=? AND kind=? AND dim='source' AND visits IS NOT NULL
+        ORDER BY visits DESC LIMIT 1
+      `).bind(siteId, kind).first<{ key: string; n: number }>()
+    : await db.prepare(`
+        SELECT COALESCE(source,'(direct)') AS key, COUNT(*) AS n
+        FROM dash_visit WHERE site_id=? AND last>=? AND last<? AND first<? AND source IS NOT NULL
+        GROUP BY COALESCE(source,'(direct)') ORDER BY n DESC LIMIT 1
+      `).bind(siteId, period.startTs, visHi, stop).first<{ key: string; n: number }>();
   return {
     pv: agg?.pv ?? 0,
     uv: agg?.uv ?? 0,
